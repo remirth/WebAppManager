@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
 use eyre::{eyre, Result, WrapErr};
+use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Text};
 use regex::Regex;
 use reqwest::blocking::Client;
@@ -9,7 +10,6 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -510,18 +510,18 @@ fn finalize_after_install(
     let re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\\.desktop$")?;
 
     let mut found: Option<PathBuf> = None;
-    let spinner = ["-", "\\", "|", "/"];
-    let mut spin_i = 0usize;
-    eprint!("Waiting for desktop entry in {} ", desktop_dir.display());
-    let _ = io::stderr().flush();
+    let pb = ProgressBar::new_spinner();
+    let style = ProgressStyle::with_template("{spinner} {msg}")
+        .unwrap()
+        .tick_chars("-\\|/ ");
+    pb.set_style(style);
+    pb.set_message(format!(
+        "Waiting for desktop entry in {}",
+        desktop_dir.display()
+    ));
+    pb.enable_steady_tick(Duration::from_millis(120));
     while Instant::now() < deadline {
-        eprint!(
-            "\rWaiting for desktop entry in {} {}",
-            desktop_dir.display(),
-            spinner[spin_i % spinner.len()]
-        );
-        let _ = io::stderr().flush();
-        spin_i = (spin_i + 1) % spinner.len();
+        pb.tick();
         if let Ok(entries) = fs::read_dir(&desktop_dir) {
             for e in entries.flatten() {
                 let name = e.file_name();
@@ -545,7 +545,7 @@ fn finalize_after_install(
         }
         sleep(Duration::from_millis(250));
     }
-    eprintln!("");
+    pb.finish_and_clear();
 
     // Best-effort shutdown of the browser we spawned
     if let Some(mut child) = browser_child.take() {

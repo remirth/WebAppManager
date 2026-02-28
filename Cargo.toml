@@ -18,3 +18,4 @@ eyre = "0.6"
 thiserror = "1.0"
 nix = { version = "0.28", features = ["user"] }
 color-eyre = "0.6.5"
+indicatif = "0.17"
