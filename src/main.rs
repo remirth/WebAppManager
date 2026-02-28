@@ -116,7 +116,6 @@ struct Browser {
     name: String,
     exe: PathBuf,
     policy_dir: Option<PathBuf>,
-    desktop_prefix: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -181,7 +180,7 @@ fn install_flow(
     vprintln!("Install requested for URL: {}", url);
 
     let client = http_client();
-    // Fetch HTML once and reuse
+    // Fetch HTML once and reuse (strict; bubble up failures)
     let html = client
         .get(&url)
         .send()
@@ -200,12 +199,10 @@ fn install_flow(
         browser.exe.display()
     );
     vprintln!("Policy dir: {:?}", browser.policy_dir);
-    vprintln!("Policy dir: {:?}", browser.policy_dir);
 
     // Check manifest using cached HTML
     let manifest = discover_manifest_from_html(&client, &url, &html).ok();
     let has_manifest = manifest.is_some();
-    vprintln!("Manifest detected: {}", has_manifest);
     vprintln!("Manifest detected: {}", has_manifest);
 
     // Derive app name
@@ -224,7 +221,6 @@ fn install_flow(
             .with_initial_value(&suggested)
             .prompt()?
     };
-    vprintln!("Resolved app name: {}", app_name);
     vprintln!("Resolved app name: {}", app_name);
 
     // Pre-flight: if a matching desktop entry already exists, offer to reuse instead of reinstalling
@@ -310,7 +306,9 @@ fn install_flow(
             save_entry(entry)?;
         } else {
             // Verify that we truly cannot write the policy dir and ask for elevation
-            let dir = browser.policy_dir.as_ref().unwrap();
+            let Some(dir) = browser.policy_dir.as_ref() else {
+                unreachable!("policy_dir should be Some when has_manifest && policy_dir.is_some() was true");
+            };
             eprintln!(
                 "Managed install requires root write access to {}",
                 dir.display()
@@ -409,7 +407,7 @@ fn launch_flow(name_opt: Option<String>) -> Result<()> {
     vprintln!("Exec command: {}", app.exec);
     let parts = shlex_split(&app.exec)?;
     let exe = parts
-        .get(0)
+        .first()
         .ok_or_else(|| eyre!("Malformed exec command"))?
         .to_string();
     let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
@@ -533,7 +531,6 @@ fn http_client() -> Client {
 struct ManifestInfo {
     name: Option<String>,
     short_name: Option<String>,
-    start_url: Option<String>,
 }
 
 fn discover_manifest_from_html(
@@ -569,10 +566,6 @@ fn discover_manifest_from_html(
         .get("short_name")
         .and_then(|x| x.as_str())
         .map(|s| s.to_string());
-    let start_url = v
-        .get("start_url")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
 
     if name.is_none() && short_name.is_none() {
         return Err(eyre!("Manifest missing name/short_name"));
@@ -581,7 +574,6 @@ fn discover_manifest_from_html(
     Ok(ManifestInfo {
         name,
         short_name,
-        start_url,
     })
 }
 
@@ -625,95 +617,81 @@ fn detect_browser() -> Result<Option<Browser>> {
             exe: which::which("google-chrome")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome")),
             policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-            desktop_prefix: "google-chrome-".into(),
         },
         Browser {
             name: "Google Chrome (stable)".into(),
             exe: which::which("google-chrome-stable")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-stable")),
             policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-            desktop_prefix: "google-chrome-".into(),
         },
         Browser {
             name: "Google Chrome (beta)".into(),
             exe: which::which("google-chrome-beta")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-beta")),
             policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-            desktop_prefix: "google-chrome-".into(),
         },
         Browser {
             name: "Google Chrome (unstable)".into(),
             exe: which::which("google-chrome-unstable")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-unstable")),
             policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-            desktop_prefix: "google-chrome-".into(),
         },
         Browser {
             name: "Chromium".into(),
             exe: which::which("chromium").unwrap_or_else(|_| PathBuf::from("/usr/bin/chromium")),
             policy_dir: Some(PathBuf::from("/etc/chromium/policies/managed")),
-            desktop_prefix: "chromium-".into(),
         },
         Browser {
             name: "Chromium (browser)".into(),
             exe: which::which("chromium-browser")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/chromium-browser")),
             policy_dir: Some(PathBuf::from("/etc/chromium/policies/managed")),
-            desktop_prefix: "chromium-".into(),
         },
         Browser {
             name: "Brave".into(),
             exe: which::which("brave-browser")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/brave-browser")),
             policy_dir: Some(PathBuf::from("/etc/brave/policies/managed")),
-            desktop_prefix: "brave-".into(),
         },
         Browser {
             name: "Vivaldi".into(),
             exe: which::which("vivaldi-stable")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/vivaldi-stable")),
             policy_dir: Some(PathBuf::from("/etc/vivaldi/policies/managed")),
-            desktop_prefix: "vivaldi-".into(),
         },
         Browser {
             name: "Microsoft Edge".into(),
             exe: which::which("microsoft-edge")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/microsoft-edge")),
             policy_dir: Some(PathBuf::from("/etc/opt/microsoft/edge/policies/managed")),
-            desktop_prefix: "microsoft-edge-".into(),
         },
         Browser {
             name: "Microsoft Edge (msedge)".into(),
             exe: which::which("msedge").unwrap_or_else(|_| PathBuf::from("/usr/bin/msedge")),
             policy_dir: Some(PathBuf::from("/etc/opt/edge/policies/managed")),
-            desktop_prefix: "microsoft-edge-".into(),
         },
         Browser {
             name: "Opera".into(),
             exe: which::which("opera").unwrap_or_else(|_| PathBuf::from("/usr/bin/opera")),
             policy_dir: Some(PathBuf::from("/etc/opera/policies/managed")),
-            desktop_prefix: "opera-".into(),
         },
         Browser {
             name: "Opera (stable)".into(),
             exe: which::which("opera-stable")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/opera-stable")),
             policy_dir: Some(PathBuf::from("/etc/opera/policies/managed")),
-            desktop_prefix: "opera-".into(),
         },
         Browser {
             name: "Iridium".into(),
             exe: which::which("iridium-browser")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/iridium-browser")),
             policy_dir: Some(PathBuf::from("/etc/iridium-browser/policies/managed")),
-            desktop_prefix: "iridium-".into(),
         },
         Browser {
             name: "Yandex Browser".into(),
             exe: which::which("yandex-browser")
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/yandex-browser")),
             policy_dir: Some(PathBuf::from("/etc/yandex-browser/policies/managed")),
-            desktop_prefix: "yandex-browser-".into(),
         },
     ];
 
@@ -729,18 +707,18 @@ fn detect_browser() -> Result<Option<Browser>> {
             if let Some(b) = candidates.iter().find(|b| b.name.contains("Chrome")) {
                 return Ok(Some(b.clone()));
             }
-        } else if def_l.contains("chromium") {
-            if let Some(b) = candidates.iter().find(|b| b.name.contains("Chromium")) {
-                return Ok(Some(b.clone()));
-            }
-        } else if def_l.contains("brave") {
-            if let Some(b) = candidates.iter().find(|b| b.name.contains("Brave")) {
-                return Ok(Some(b.clone()));
-            }
-        } else if def_l.contains("vivaldi") {
-            if let Some(b) = candidates.iter().find(|b| b.name.contains("Vivaldi")) {
-                return Ok(Some(b.clone()));
-            }
+        } else if def_l.contains("chromium")
+            && let Some(b) = candidates.iter().find(|b| b.name.contains("Chromium"))
+        {
+            return Ok(Some(b.clone()));
+        } else if def_l.contains("brave")
+            && let Some(b) = candidates.iter().find(|b| b.name.contains("Brave"))
+        {
+            return Ok(Some(b.clone()));
+        } else if def_l.contains("vivaldi")
+            && let Some(b) = candidates.iter().find(|b| b.name.contains("Vivaldi"))
+        {
+            return Ok(Some(b.clone()));
         }
     }
 
@@ -856,15 +834,15 @@ fn upsert_force_list_policy(existing_json: Option<&str>, url: &str) -> Result<St
     // Check for existing URL
     let mut found = false;
     for item in arr.iter_mut() {
-        if let Some(u) = item.get("url").and_then(|x| x.as_str()) {
-            if u == url {
-                // Ensure default_launch_container is window
-                if !item.get("default_launch_container").is_some() {
-                    item["default_launch_container"] = serde_json::json!("window");
-                }
-                found = true;
-                break;
+        if let Some(u) = item.get("url").and_then(|x| x.as_str())
+            && u == url
+        {
+            // Ensure default_launch_container is window
+            if item.get("default_launch_container").is_none() {
+                item["default_launch_container"] = serde_json::json!("window");
             }
+            found = true;
+            break;
         }
     }
     if !found {
@@ -922,16 +900,11 @@ fn finalize_after_install(
             if let Ok(entries) = fs::read_dir(desktop_dir) {
                 for e in entries.flatten() {
                     let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
-                        if let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p)) {
-                            if let Ok(mt) = meta.modified() {
-                                cands.push(DesktopCandidate {
-                                    path: p,
-                                    text: txt,
-                                    modified: mt,
-                                });
-                            }
-                        }
+                    if p.extension().and_then(|s| s.to_str()) == Some("desktop")
+                        && let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p))
+                        && let Ok(mt) = meta.modified()
+                    {
+                        cands.push(DesktopCandidate { path: p, text: txt, modified: mt });
                     }
                 }
             }
@@ -996,13 +969,11 @@ fn finalize_after_install(
             if let Ok(entries) = fs::read_dir(desktop_dir) {
                 for e in entries.flatten() {
                     let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
-                        if let Ok(txt) = fs::read_to_string(&p) {
-                            let (_, _, _, ok) = desktop_file_matches(&txt, app_name, url);
-                            if ok {
-                                paths.push(p);
-                            }
-                        }
+                    if p.extension().and_then(|s| s.to_str()) == Some("desktop")
+                        && let Ok(txt) = fs::read_to_string(&p)
+                    {
+                        let (_, _, _, ok) = desktop_file_matches(&txt, app_name, url);
+                        if ok { paths.push(p); }
                     }
                 }
             }
@@ -1064,16 +1035,11 @@ fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<Path
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
-                    if let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p)) {
-                        if let Ok(mt) = meta.modified() {
-                            cands.push(DesktopCandidate {
-                                path: p,
-                                text: txt,
-                                modified: mt,
-                            });
-                        }
-                    }
+                if p.extension().and_then(|s| s.to_str()) == Some("desktop")
+                    && let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p))
+                    && let Ok(mt) = meta.modified()
+                {
+                    cands.push(DesktopCandidate { path: p, text: txt, modified: mt });
                 }
             }
         }
@@ -1102,10 +1068,10 @@ fn find_policy_duplicates(dir: &Path, url: &str) -> Result<Vec<(PathBuf, usize)>
         };
         let mut count = 0usize;
         for item in list {
-            if let Some(u) = item.get("url").and_then(|x| x.as_str()) {
-                if u == url {
-                    count += 1;
-                }
+            if let Some(u) = item.get("url").and_then(|x| x.as_str())
+                && u == url
+            {
+                count += 1;
             }
         }
         if count > 0 {
@@ -1272,7 +1238,7 @@ Categories=Network;
         icon_path
             .as_ref()
             .map(|p| format!("Icon={}", p.display()))
-            .unwrap_or_else(|| "".to_string())
+            .unwrap_or_default()
     );
 
     let desktop_dir = base.data_dir().join("applications");
@@ -1417,8 +1383,8 @@ fn shlex_split(cmd: &str) -> Result<Vec<String>> {
 
 // Predicate used by finalize/install to decide if a desktop entry matches the app
 fn desktop_file_matches(txt: &str, app_name: &str, url: &str) -> (bool, bool, bool, bool) {
-    assert!(app_name.trim().len() > 0, "expected_name must be non-empty");
-    assert!(url.trim().len() > 0, "expected_url must be non-empty");
+    assert!(!app_name.trim().is_empty(), "expected_name must be non-empty");
+    assert!(!url.trim().is_empty(), "expected_url must be non-empty");
 
     // Name can be localized: Name[xx]=, so allow both
     let mut name_ok = false;
@@ -1428,12 +1394,12 @@ fn desktop_file_matches(txt: &str, app_name: &str, url: &str) -> (bool, bool, bo
             if rest.trim() == app_name {
                 name_ok = true;
             }
-        } else if line.starts_with("Name[") {
-            if let Some(eq_idx) = line.find('=') {
-                let val = &line[eq_idx + 1..];
-                if val.trim() == app_name {
-                    name_ok = true;
-                }
+        } else if line.starts_with("Name[")
+            && let Some(eq_idx) = line.find('=')
+        {
+            let val = &line[eq_idx + 1..];
+            if val.trim() == app_name {
+                name_ok = true;
             }
         }
         if let Some(rest) = line.strip_prefix("Exec=") {
@@ -1457,12 +1423,12 @@ fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Option<Path
     let mut newer: Vec<(PathBuf, SystemTime)> = vec![];
     let mut all: Vec<(PathBuf, SystemTime)> = vec![];
     for p in paths {
-        if let Ok(meta) = fs::metadata(p) {
-            if let Ok(mt) = meta.modified() {
-                all.push((p.clone(), mt));
-                if mt >= start_time {
-                    newer.push((p.clone(), mt));
-                }
+        if let Ok(meta) = fs::metadata(p)
+            && let Ok(mt) = meta.modified()
+        {
+            all.push((p.clone(), mt));
+            if mt >= start_time {
+                newer.push((p.clone(), mt));
             }
         }
     }
@@ -1522,11 +1488,11 @@ fn select_desktop_entry<'a>(
     start_time: SystemTime,
 ) -> Option<&'a DesktopCandidate> {
     assert!(
-        expected_name.trim().len() > 0,
+        !expected_name.trim().is_empty(),
         "expected_name must be non-empty"
     );
     assert!(
-        expected_url.trim().len() > 0,
+        !expected_url.trim().is_empty(),
         "expected_url must be non-empty"
     );
 
