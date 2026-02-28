@@ -8,7 +8,7 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -1419,15 +1419,8 @@ fn shlex_split(cmd: &str) -> Result<Vec<String>> {
 fn desktop_file_matches(txt: &str, app_name: &str, url: &str) -> (bool, bool, bool, bool) {
     assert!(app_name.trim().len() > 0, "expected_name must be non-empty");
     assert!(url.trim().len() > 0, "expected_url must be non-empty");
-    assert!(
-        txt.contains("\nName=") || txt.starts_with("Name="),
-        "Desktop entry missing Name= line"
-    );
-    assert!(
-        txt.contains("\nExec=") || txt.starts_with("Exec="),
-        "Desktop entry missing Exec= line"
-    );
 
+    // Name can be localized: Name[xx]=, so allow both
     let mut name_ok = false;
     let mut exec_line: Option<String> = None;
     for line in txt.lines() {
@@ -1435,14 +1428,22 @@ fn desktop_file_matches(txt: &str, app_name: &str, url: &str) -> (bool, bool, bo
             if rest.trim() == app_name {
                 name_ok = true;
             }
-            // do not break; we still want to find Exec
+        } else if line.starts_with("Name[") {
+            if let Some(eq_idx) = line.find('=') {
+                let val = &line[eq_idx + 1..];
+                if val.trim() == app_name {
+                    name_ok = true;
+                }
+            }
         }
         if let Some(rest) = line.strip_prefix("Exec=") {
             exec_line = Some(rest.trim().to_string());
         }
     }
+
+    // URL may not be present for managed PWAs; still check for textual presence
     let matched_url = txt.contains(url);
-    let matched_appid = txt.contains("--app-id=");
+    let matched_appid = txt.contains("--app-id=") || txt.contains("StartupWMClass=crx_");
     let bad_default_profile = exec_line
         .as_ref()
         .map(|e| e.contains("--profile-directory=Default"))
@@ -1490,7 +1491,7 @@ fn exec_from_text(txt: &str) -> Option<String> {
 
 fn prompt_choose_desktop(cands: &[&DesktopCandidate]) -> Option<PathBuf> {
     let mut labels = Vec::new();
-    for (i, c) in cands.iter().enumerate() {
+    for c in cands.iter() {
         let exec = exec_from_text(&c.text).unwrap_or_default();
         let short_exec = if exec.len() > 80 {
             format!("{}…", &exec[..80])
