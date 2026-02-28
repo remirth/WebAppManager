@@ -4,7 +4,7 @@ use eyre::{Result, WrapErr, eyre};
 use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
 use regex::Regex;
-use reqwest::blocking::Client;
+use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -187,17 +187,19 @@ async fn main() -> Result<()> {
             devtools_port,
             interactive,
             manifest_timeout,
-        } => install_flow(
-            url,
-            timeout,
-            name,
-            isolated_profile,
-            fetch_mode,
-            devtools_port,
-            interactive,
-            manifest_timeout,
-        )
-        .await?,
+        } => {
+            install_flow(
+                url,
+                timeout,
+                name,
+                isolated_profile,
+                fetch_mode,
+                devtools_port,
+                interactive,
+                manifest_timeout,
+            )
+            .await?
+        }
         Commands::Launch { name } => launch_flow(name).await?,
         Commands::List => list_flow().await?,
         Commands::Remove { name } => remove_flow(name).await?,
@@ -248,7 +250,7 @@ async fn install_flow(
             }
         }
     } else {
-        match fetch_page_html(&client, &url) {
+        match fetch_page_html(&client, &url).await {
             Ok(t) => t,
             Err(e) => {
                 let is_403 = e.to_string().contains("HTTP status: 403");
@@ -279,9 +281,11 @@ async fn install_flow(
     };
 
     // Check manifest using cached HTML
-    let mut manifest = discover_manifest_from_html(&client, &url, &html).ok();
+    let mut manifest = discover_manifest_from_html(&client, &url, &html).await.ok();
     // Check default /manifest.json first (fast-path)
-    if manifest.is_none() && let Ok(mi) = try_fetch_default_manifest(&client, &url) {
+    if manifest.is_none()
+        && let Ok(mi) = try_fetch_default_manifest(&client, &url).await
+    {
         manifest = Some(mi);
     }
 
@@ -290,7 +294,10 @@ async fn install_flow(
     }
 
     if manifest.is_none() && !interactive {
-        manifest = devtools_fetch_manifest_json(&browser, &url, devtools_port_cli, manifest_timeout).await.ok();
+        manifest =
+            devtools_fetch_manifest_json(&browser, &url, devtools_port_cli, manifest_timeout)
+                .await
+                .ok();
     }
     // Final fallback: no manifest found; proceed without managed install
     let has_manifest = manifest.is_some();
@@ -435,7 +442,7 @@ async fn install_flow(
                         &url,
                         &html,
                         isolated_profile,
-                    )?;
+                    ).await?;
                     save_entry(entry)?;
                 } else {
                     return Err(eyre!(
@@ -460,7 +467,7 @@ async fn install_flow(
             &url,
             &html,
             isolated_profile,
-        )?;
+        ).await?;
         save_entry(entry)?;
     }
 
@@ -650,7 +657,7 @@ fn make_user_agent(browser: &Browser) -> String {
     )
 }
 
-fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
+async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
     // Accept-Language from environment
     let al = std::env::var("LC_ALL")
         .ok()
@@ -682,12 +689,12 @@ fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
         .header("Accept-Language", al)
         .header("Referer", url);
 
-    let resp = req.send().wrap_err("GET page")?;
+    let resp = req.send().await.wrap_err("GET page")?;
     let status = resp.status();
     if !status.is_success() {
         if TRACE_FETCH.load(Ordering::Relaxed) {
             // Attempt to read body for debugging
-            let body = resp.text().unwrap_or_default();
+            let body = resp.text().await.unwrap_or_default();
             let preview = if body.len() > 2048 {
                 format!("{}…", &body[..2048])
             } else {
@@ -698,7 +705,7 @@ fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
         }
         return Err(eyre!("HTTP status: {}", status));
     }
-    let text = resp.text().wrap_err("read body")?;
+    let text = resp.text().await.wrap_err("read body")?;
     Ok(text)
 }
 
@@ -792,7 +799,7 @@ struct ManifestInfo {
     short_name: Option<String>,
 }
 
-fn discover_manifest_from_html(
+async fn discover_manifest_from_html(
     client: &Client,
     page_url: &str,
     html: &str,
@@ -811,10 +818,12 @@ fn discover_manifest_from_html(
     let text = client
         .get(manifest_url.as_str())
         .send()
+        .await
         .wrap_err("GET manifest")?
         .error_for_status()
         .wrap_err("manifest HTTP status")?
         .text()
+        .await
         .wrap_err("manifest read")?;
     let v: serde_json::Value = serde_json::from_str(&text).wrap_err("parse manifest json")?;
     let name = v
@@ -834,15 +843,17 @@ fn discover_manifest_from_html(
 }
 
 // Attempt to fetch /manifest.json directly at site root
-fn try_fetch_default_manifest(client: &Client, page_url: &str) -> Result<ManifestInfo> {
+async fn try_fetch_default_manifest(client: &Client, page_url: &str) -> Result<ManifestInfo> {
     let mut base = Url::parse(page_url)?;
     base.set_path("/manifest.json");
     base.set_query(None);
     let resp = client
         .get(base.as_str())
-        .send()?
+        .send()
+        .await?
         .error_for_status()?
-        .text()?;
+        .text()
+        .await?;
     let v: serde_json::Value = serde_json::from_str(&resp)?;
     let name = v
         .get("name")
@@ -864,9 +875,10 @@ async fn interactive_extract_manifest(
     eprintln!("A window will appear; complete authentication if needed, then return here.");
     let _ =
         Text::new("Press ENTER here after you have signed in and the page looks ready...").prompt();
-    let (final_url, href) = oxide::co_interactive_find_manifest(url, browser.exe.clone(), manifest_timeout)
-        .await
-        .ok()?;
+    let (final_url, href) =
+        oxide::co_interactive_find_manifest(url, browser.exe.clone(), manifest_timeout)
+            .await
+            .ok()?;
     let base = Url::parse(&final_url).ok()?;
     let manifest_url = base.join(&href).ok()?;
     let text = oxide::co_fetch_manifest_json(manifest_url.as_str(), browser.exe.clone(), &[])
@@ -890,13 +902,21 @@ async fn devtools_fetch_manifest_json(
     _port_override: Option<u16>,
     manifest_timeout: u64,
 ) -> Result<ManifestInfo> {
-    let (final_url, href) = devtools_extract_manifest_href(browser, page_url, None, manifest_timeout).await?;
+    let (final_url, href) =
+        devtools_extract_manifest_href(browser, page_url, None, manifest_timeout).await?;
     let base = Url::parse(&final_url).unwrap_or_else(|_| Url::parse(page_url).unwrap());
     let manifest_url = base.join(&href).wrap_err("resolve manifest href")?;
-    let body = oxide::co_fetch_manifest_json(manifest_url.as_str(), browser.exe.clone(), &[]).await?;
+    let body =
+        oxide::co_fetch_manifest_json(manifest_url.as_str(), browser.exe.clone(), &[]).await?;
     let v: serde_json::Value = serde_json::from_str(&body).wrap_err("parse manifest json")?;
-    let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
-    let short_name = v.get("short_name").and_then(|x| x.as_str()).map(|s| s.to_string());
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let short_name = v
+        .get("short_name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
     Ok(ManifestInfo { name, short_name })
 }
 
@@ -1512,7 +1532,7 @@ fn sanitize_name(name: &str) -> String {
     s
 }
 
-fn create_user_desktop_app_with_cached_html(
+async fn create_user_desktop_app_with_cached_html(
     browser: &Browser,
     client: &Client,
     app_name: &str,
@@ -1549,7 +1569,7 @@ fn create_user_desktop_app_with_cached_html(
     };
     vprintln!("Exec command for user desktop: {}", exec_cmd);
 
-    let icon_path = try_fetch_site_icon_from_html(client, url, html).ok();
+    let icon_path = try_fetch_site_icon_from_html(client, url, html).await.ok();
 
     let desktop_contents = format!(
         "[Desktop Entry]
@@ -1588,7 +1608,7 @@ Categories=Network;
     })
 }
 
-fn try_fetch_site_icon_from_html(client: &Client, page_url: &str, html: &str) -> Result<PathBuf> {
+async fn try_fetch_site_icon_from_html(client: &Client, page_url: &str, html: &str) -> Result<PathBuf> {
     let doc = Html::parse_document(html);
     let sel = Selector::parse(r#"link[rel~="icon"]"#).unwrap();
     let base = Url::parse(page_url)?;
@@ -1605,10 +1625,12 @@ fn try_fetch_site_icon_from_html(client: &Client, page_url: &str, html: &str) ->
     let bytes = client
         .get(icon_url.as_str())
         .send()
+        .await
         .wrap_err("GET icon")?
         .error_for_status()
         .wrap_err("icon HTTP status")?
         .bytes()
+        .await
         .wrap_err("icon body")?;
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
     let icons_dir = base.data_dir().join("webappopener").join("icons");
