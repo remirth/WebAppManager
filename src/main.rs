@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
-use eyre::{eyre, Result, WrapErr};
+use eyre::{Result, WrapErr, eyre};
 use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
 use regex::Regex;
@@ -542,11 +542,7 @@ fn guess_title_from_html(html: &str) -> Option<String> {
         .collect::<String>()
         .trim()
         .to_string();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title)
-    }
+    if title.is_empty() { None } else { Some(title) }
 }
 
 fn detect_browser() -> Result<Option<Browser>> {
