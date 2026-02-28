@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
 use eyre::{eyre, Result, WrapErr};
-use inquire::Text;
+use inquire::{Confirm, Text};
 use regex::Regex;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
@@ -29,6 +29,8 @@ enum Commands {
         url: Option<String>,
         #[arg(long, value_name = "SECONDS", default_value_t = 45)]
         timeout: u64,
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
     },
     Launch {
         name: Option<String>,
@@ -73,7 +75,7 @@ fn main() -> Result<()> {
     color_eyre::install().ok(); // no-op if unavailable
     let cli = Cli::parse();
     match cli.command {
-        Commands::Install { url, timeout } => install_flow(url, timeout)?,
+        Commands::Install { url, timeout, name } => install_flow(url, timeout, name)?,
         Commands::Launch { name } => launch_flow(name)?,
         Commands::List => list_flow()?,
         Commands::Remove { name } => remove_flow(name)?,
@@ -81,7 +83,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn install_flow(url_opt: Option<String>, timeout_secs: u64) -> Result<()> {
+fn install_flow(
+    url_opt: Option<String>,
+    timeout_secs: u64,
+    name_opt: Option<String>,
+) -> Result<()> {
     let url = match url_opt {
         Some(u) => u,
         None => Text::new("Enter URL to install:").prompt()?,
@@ -121,23 +127,57 @@ fn install_flow(url_opt: Option<String>, timeout_secs: u64) -> Result<()> {
     } else {
         guess_title_from_html(&html).unwrap_or_else(|| url.clone())
     };
-    let app_name = Text::new("App name:")
-        .with_initial_value(&suggested)
-        .prompt()?;
+    let app_name = if let Some(n) = name_opt {
+        n
+    } else {
+        Text::new("App name:")
+            .with_initial_value(&suggested)
+            .prompt()?
+    };
 
-    if has_manifest && can_write_policy(&browser) {
-        eprintln!("Valid manifest found. Installing via managed policy (WebAppInstallForceList).");
-        let child = managed_install(&browser, &app_name, &url)?;
-        let entry = finalize_after_install(
-            &browser,
-            &app_name,
-            &url,
-            AppKind::ManagedPwa,
-            None,
-            Duration::from_secs(timeout_secs),
-            Some(child),
-        )?;
-        save_entry(entry)?;
+    if has_manifest
+        && browser
+            .policy_dir
+            .as_ref()
+            .map(|d| d.exists())
+            .unwrap_or(false)
+    {
+        // We prefer managed policy path when manifest and policy dir present
+        if can_write_policy(&browser) {
+            eprintln!(
+                "Valid manifest found. Installing via managed policy (WebAppInstallForceList)."
+            );
+            let child = managed_install(&browser, &app_name, &url)?;
+            let entry = finalize_after_install(
+                &browser,
+                &app_name,
+                &url,
+                AppKind::ManagedPwa,
+                None,
+                Duration::from_secs(timeout_secs),
+                Some(child),
+            )?;
+            save_entry(entry)?;
+        } else {
+            // Verify that we truly cannot write the policy dir and ask for elevation
+            let dir = browser.policy_dir.as_ref().unwrap();
+            eprintln!(
+                "Managed install requires root write access to {}",
+                dir.display()
+            );
+            let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
+                .with_default(true)
+                .prompt()?;
+            if consent {
+                // Re-exec self with sudo/pkexec, passing computed name and timeout
+                reexec_as_root(&url, &app_name, timeout_secs)?;
+                return Ok(());
+            } else {
+                return Err(eyre!(
+                    "Managed install requested but root access not granted; aborting."
+                ));
+            }
+        }
     } else {
         if has_manifest {
             eprintln!(
@@ -657,6 +697,55 @@ fn try_fetch_site_icon_from_html(client: &Client, page_url: &str, html: &str) ->
     let path = icons_dir.join(name);
     fs::write(&path, &bytes)?;
     Ok(path)
+}
+
+fn reexec_as_root(url: &str, app_name: &str, timeout: u64) -> Result<()> {
+    use std::process::Stdio as _Stdio;
+    let exe = std::env::current_exe().wrap_err("current_exe")?;
+    let exe_str = exe.to_string_lossy().to_string();
+    let args = vec![
+        "install".to_string(),
+        "--timeout".to_string(),
+        timeout.to_string(),
+        "--name".to_string(),
+        app_name.to_string(),
+        url.to_string(),
+    ];
+
+    if which::which("pkexec").is_ok() {
+        let status = Command::new("pkexec")
+            .arg(&exe_str)
+            .args(&args)
+            .stdin(_Stdio::inherit())
+            .stdout(_Stdio::inherit())
+            .stderr(_Stdio::inherit())
+            .status()
+            .wrap_err("pkexec failed")?;
+        if !status.success() {
+            return Err(eyre!("pkexec returned non-zero status: {}", status));
+        }
+        return Ok(());
+    }
+
+    if which::which("sudo").is_ok() {
+        let status = Command::new("sudo")
+            .arg("-E")
+            .arg(&exe_str)
+            .args(&args)
+            .stdin(_Stdio::inherit())
+            .stdout(_Stdio::inherit())
+            .stderr(_Stdio::inherit())
+            .status()
+            .wrap_err("sudo failed")?;
+        if !status.success() {
+            return Err(eyre!("sudo returned non-zero status: {}", status));
+        }
+        return Ok(());
+    }
+
+    Err(eyre!(
+        "Neither pkexec nor sudo is available to elevate permissions"
+    ))
 }
 
 fn shell_escape<D: std::fmt::Display>(d: D) -> String {
