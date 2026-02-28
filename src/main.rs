@@ -81,6 +81,9 @@ enum Commands {
         timeout: u64,
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        /// Use an isolated browser profile for --app window
+        #[arg(long, default_value_t = false)]
+        isolated_profile: bool,
     },
     Launch {
         name: Option<String>,
@@ -151,7 +154,12 @@ fn main() -> Result<()> {
         );
     }
     match cli.command {
-        Commands::Install { url, timeout, name } => install_flow(url, timeout, name)?,
+        Commands::Install {
+            url,
+            timeout,
+            name,
+            isolated_profile,
+        } => install_flow(url, timeout, name, isolated_profile)?,
         Commands::Launch { name } => launch_flow(name)?,
         Commands::List => list_flow()?,
         Commands::Remove { name } => remove_flow(name)?,
@@ -163,6 +171,7 @@ fn install_flow(
     url_opt: Option<String>,
     timeout_secs: u64,
     name_opt: Option<String>,
+    isolated_profile: bool,
 ) -> Result<()> {
     let url = match url_opt {
         Some(u) => u,
@@ -329,7 +338,12 @@ fn install_flow(
                     eprintln!("Falling back to per-user --app desktop entry (no root required).");
                     vprintln!("Creating per-user desktop entry");
                     let entry = create_user_desktop_app_with_cached_html(
-                        &browser, &client, &app_name, &url, &html,
+                        &browser,
+                        &client,
+                        &app_name,
+                        &url,
+                        &html,
+                        isolated_profile,
                     )?;
                     save_entry(entry)?;
                 } else {
@@ -348,8 +362,14 @@ fn install_flow(
             eprintln!("No manifest found. Creating per-user --app desktop entry.");
         }
         vprintln!("Creating per-user desktop entry");
-        let entry =
-            create_user_desktop_app_with_cached_html(&browser, &client, &app_name, &url, &html)?;
+        let entry = create_user_desktop_app_with_cached_html(
+            &browser,
+            &client,
+            &app_name,
+            &url,
+            &html,
+            isolated_profile,
+        )?;
         save_entry(entry)?;
     }
 
@@ -916,12 +936,47 @@ fn finalize_after_install(
                 }
             }
         }
-        if let Some(sel) = select_desktop_entry(&cands, app_name, url, start_time) {
-            // Only accept newly modified candidates during the wait loop
-            if sel.modified >= start_time {
+        // Find all matches first
+        let mut matches: Vec<&DesktopCandidate> = cands
+            .iter()
+            .filter(|c| {
+                let (_, _, _, ok) = desktop_file_matches(&c.text, app_name, url);
+                ok
+            })
+            .collect();
+        // Prefer newly modified
+        let mut newer: Vec<&DesktopCandidate> = matches
+            .iter()
+            .copied()
+            .filter(|c| c.modified >= start_time)
+            .collect();
+        let set = if !newer.is_empty() {
+            &mut newer
+        } else {
+            &mut matches
+        };
+        if !set.is_empty() {
+            // Find latest time among candidates
+            set.sort_by_key(|c| c.modified);
+            let latest = set.last().unwrap().modified;
+            let latest_group: Vec<&DesktopCandidate> = set
+                .iter()
+                .copied()
+                .filter(|c| c.modified == latest)
+                .collect();
+            if latest_group.len() == 1 {
+                let sel = latest_group[0];
                 vprintln!("Selected desktop: {}", sel.path.display());
                 found = Some(sel.path.clone());
                 break;
+            } else {
+                // Disambiguate by prompting user
+                pb.finish_and_clear();
+                if let Some(choice) = prompt_choose_desktop(&latest_group) {
+                    vprintln!("User selected desktop: {}", choice.display());
+                    found = Some(choice);
+                    break;
+                }
             }
         }
         sleep(Duration::from_millis(250));
@@ -1168,6 +1223,7 @@ fn create_user_desktop_app_with_cached_html(
     app_name: &str,
     url: &str,
     html: &str,
+    use_isolated_profile: bool,
 ) -> Result<AppEntry> {
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
     let home = base.home_dir();
@@ -1176,15 +1232,26 @@ fn create_user_desktop_app_with_cached_html(
 
     let sanitized = sanitize_name(app_name);
     let profile_dir = profiles_dir.join(&sanitized);
-    vprintln!("Profile dir: {}", profile_dir.display());
+    if use_isolated_profile {
+        vprintln!("Profile dir: {}", profile_dir.display());
+    }
 
-    let exec_cmd = format!(
-        "{} --user-data-dir={} --no-first-run --no-default-browser-check --class={} --app={}",
-        shell_escape(browser.exe.display()),
-        shell_escape(profile_dir.display()),
-        sanitized,
-        url
-    );
+    let exec_cmd = if use_isolated_profile {
+        format!(
+            "{} --user-data-dir={} --no-first-run --no-default-browser-check --class={} --app={}",
+            shell_escape(browser.exe.display()),
+            shell_escape(profile_dir.display()),
+            sanitized,
+            url
+        )
+    } else {
+        format!(
+            "{} --no-first-run --no-default-browser-check --class={} --app={}",
+            shell_escape(browser.exe.display()),
+            sanitized,
+            url
+        )
+    };
     vprintln!("Exec command for user desktop: {}", exec_cmd);
 
     let icon_path = try_fetch_site_icon_from_html(client, url, html).ok();
@@ -1410,6 +1477,41 @@ struct DesktopCandidate {
     path: PathBuf,
     text: String,
     modified: SystemTime,
+}
+
+fn exec_from_text(txt: &str) -> Option<String> {
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("Exec=") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn prompt_choose_desktop(cands: &[&DesktopCandidate]) -> Option<PathBuf> {
+    let mut labels = Vec::new();
+    for (i, c) in cands.iter().enumerate() {
+        let exec = exec_from_text(&c.text).unwrap_or_default();
+        let short_exec = if exec.len() > 80 {
+            format!("{}…", &exec[..80])
+        } else {
+            exec
+        };
+        labels.push(format!("{} | Exec: {}", c.path.display(), short_exec));
+    }
+    let choice = Select::new("Multiple desktop entries found. Choose one:", labels)
+        .prompt()
+        .ok()?;
+    let idx = cands.iter().position(|c| {
+        let exec = exec_from_text(&c.text).unwrap_or_default();
+        let short_exec = if exec.len() > 80 {
+            format!("{}…", &exec[..80])
+        } else {
+            exec
+        };
+        choice == format!("{} | Exec: {}", c.path.display(), short_exec)
+    })?;
+    Some(cands[idx].path.clone())
 }
 
 fn select_desktop_entry<'a>(
