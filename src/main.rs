@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
-use eyre::{Result, WrapErr, eyre};
+use eyre::{eyre, Result, WrapErr};
 use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
 use regex::Regex;
@@ -17,6 +17,39 @@ use std::thread::sleep;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 use url::Url;
+
+// Return all application directories to search for .desktop files
+fn application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // XDG_DATA_HOME
+    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
+        dirs.push(PathBuf::from(xdg_home).join("applications"));
+    } else if let Some(base) = BaseDirs::new() {
+        dirs.push(base.data_dir().join("applications"));
+    }
+    // XDG_DATA_DIRS (colon-separated)
+    let xdg_dirs = std::env::var("XDG_DATA_DIRS")
+        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+    for p in xdg_dirs.split(':') {
+        if !p.trim().is_empty() {
+            dirs.push(PathBuf::from(p).join("applications"));
+        }
+    }
+    // Snap and Flatpak common locations
+    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    if let Some(base) = BaseDirs::new() {
+        dirs.push(
+            base.home_dir()
+                .join(".local/share/flatpak/exports/share/applications"),
+        );
+    }
+    // Deduplicate and retain existing
+    dirs.sort();
+    dirs.dedup();
+    dirs.retain(|d| d.exists());
+    dirs
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "WebAppOpener")]
@@ -542,7 +575,11 @@ fn guess_title_from_html(html: &str) -> Option<String> {
         .collect::<String>()
         .trim()
         .to_string();
-    if title.is_empty() { None } else { Some(title) }
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
 }
 
 fn detect_browser() -> Result<Option<Browser>> {
@@ -571,8 +608,36 @@ fn detect_browser() -> Result<Option<Browser>> {
             desktop_prefix: "google-chrome-".into(),
         },
         Browser {
+            name: "Google Chrome (stable)".into(),
+            exe: which::which("google-chrome-stable")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-stable")),
+            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
+            desktop_prefix: "google-chrome-".into(),
+        },
+        Browser {
+            name: "Google Chrome (beta)".into(),
+            exe: which::which("google-chrome-beta")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-beta")),
+            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
+            desktop_prefix: "google-chrome-".into(),
+        },
+        Browser {
+            name: "Google Chrome (unstable)".into(),
+            exe: which::which("google-chrome-unstable")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-unstable")),
+            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
+            desktop_prefix: "google-chrome-".into(),
+        },
+        Browser {
             name: "Chromium".into(),
             exe: which::which("chromium").unwrap_or_else(|_| PathBuf::from("/usr/bin/chromium")),
+            policy_dir: Some(PathBuf::from("/etc/chromium/policies/managed")),
+            desktop_prefix: "chromium-".into(),
+        },
+        Browser {
+            name: "Chromium (browser)".into(),
+            exe: which::which("chromium-browser")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/chromium-browser")),
             policy_dir: Some(PathBuf::from("/etc/chromium/policies/managed")),
             desktop_prefix: "chromium-".into(),
         },
@@ -589,6 +654,46 @@ fn detect_browser() -> Result<Option<Browser>> {
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/vivaldi-stable")),
             policy_dir: Some(PathBuf::from("/etc/vivaldi/policies/managed")),
             desktop_prefix: "vivaldi-".into(),
+        },
+        Browser {
+            name: "Microsoft Edge".into(),
+            exe: which::which("microsoft-edge")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/microsoft-edge")),
+            policy_dir: Some(PathBuf::from("/etc/opt/microsoft/edge/policies/managed")),
+            desktop_prefix: "microsoft-edge-".into(),
+        },
+        Browser {
+            name: "Microsoft Edge (msedge)".into(),
+            exe: which::which("msedge").unwrap_or_else(|_| PathBuf::from("/usr/bin/msedge")),
+            policy_dir: Some(PathBuf::from("/etc/opt/edge/policies/managed")),
+            desktop_prefix: "microsoft-edge-".into(),
+        },
+        Browser {
+            name: "Opera".into(),
+            exe: which::which("opera").unwrap_or_else(|_| PathBuf::from("/usr/bin/opera")),
+            policy_dir: Some(PathBuf::from("/etc/opera/policies/managed")),
+            desktop_prefix: "opera-".into(),
+        },
+        Browser {
+            name: "Opera (stable)".into(),
+            exe: which::which("opera-stable")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/opera-stable")),
+            policy_dir: Some(PathBuf::from("/etc/opera/policies/managed")),
+            desktop_prefix: "opera-".into(),
+        },
+        Browser {
+            name: "Iridium".into(),
+            exe: which::which("iridium-browser")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/iridium-browser")),
+            policy_dir: Some(PathBuf::from("/etc/iridium-browser/policies/managed")),
+            desktop_prefix: "iridium-".into(),
+        },
+        Browser {
+            name: "Yandex Browser".into(),
+            exe: which::which("yandex-browser")
+                .unwrap_or_else(|_| PathBuf::from("/usr/bin/yandex-browser")),
+            policy_dir: Some(PathBuf::from("/etc/yandex-browser/policies/managed")),
+            desktop_prefix: "yandex-browser-".into(),
         },
     ];
 
@@ -619,7 +724,22 @@ fn detect_browser() -> Result<Option<Browser>> {
         }
     }
 
-    for pref in ["Chromium", "Google Chrome", "Brave", "Vivaldi"] {
+    for pref in [
+        "Chromium",
+        "Chromium (browser)",
+        "Google Chrome",
+        "Google Chrome (stable)",
+        "Google Chrome (beta)",
+        "Google Chrome (unstable)",
+        "Brave",
+        "Vivaldi",
+        "Microsoft Edge",
+        "Microsoft Edge (msedge)",
+        "Opera",
+        "Opera (stable)",
+        "Iridium",
+        "Yandex Browser",
+    ] {
         if let Some(b) = candidates.iter().find(|b| b.name == pref) {
             return Ok(Some(b.clone()));
         }
@@ -745,8 +865,8 @@ fn finalize_after_install(
     timeout: Duration,
     mut browser_child: Option<Child>,
 ) -> Result<AppEntry> {
-    let base = BaseDirs::new().ok_or_else(|| eyre!("Cannot resolve base dirs"))?;
-    let desktop_dir = base.data_dir().join("applications");
+    // Collect candidate desktop entries across all known application dirs
+    let app_dirs = application_dirs();
 
     // Capture start time to prefer new/updated entries
     let start_time = SystemTime::now();
@@ -754,13 +874,16 @@ fn finalize_after_install(
     let deadline = Instant::now() + timeout;
     // Real-world desktop entry names look like:
     // chrome-<appId>-Profile_*.desktop or chromium-... etc.
-    // NOTE: raw strings need only a single backslash to escape '.' in regex
-    let re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\.desktop$")?;
+    // NOTE: raw strings need only a single backslash to escape '.' in regex (unused now)
+    let _re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\.desktop$")?;
 
-    vprintln!("Scanning for desktop entries in: {}", desktop_dir.display());
     vprintln!(
-        "Filename pattern: {}",
-        r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\.desktop$"
+        "Scanning application dirs: {}",
+        app_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
     let mut found: Option<PathBuf> = None;
@@ -769,27 +892,25 @@ fn finalize_after_install(
         .unwrap()
         .tick_chars("-\\|/ ");
     pb.set_style(style);
-    pb.set_message(format!(
-        "Waiting for desktop entry in {}",
-        desktop_dir.display()
-    ));
+    pb.set_message("Waiting for desktop entry in application dirs".to_string());
     pb.enable_steady_tick(Duration::from_millis(120));
     while Instant::now() < deadline {
         pb.tick();
         // Build candidate list and use pure selector
         let mut cands: Vec<DesktopCandidate> = vec![];
-        if let Ok(entries) = fs::read_dir(&desktop_dir) {
-            for e in entries.flatten() {
-                let name_s = e.file_name().to_string_lossy().into_owned();
-                if re.is_match(&name_s) {
+        for desktop_dir in &app_dirs {
+            if let Ok(entries) = fs::read_dir(desktop_dir) {
+                for e in entries.flatten() {
                     let p = e.path();
-                    if let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p)) {
-                        if let Ok(mt) = meta.modified() {
-                            cands.push(DesktopCandidate {
-                                path: p,
-                                text: txt,
-                                modified: mt,
-                            });
+                    if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
+                        if let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p)) {
+                            if let Ok(mt) = meta.modified() {
+                                cands.push(DesktopCandidate {
+                                    path: p,
+                                    text: txt,
+                                    modified: mt,
+                                });
+                            }
                         }
                     }
                 }
@@ -816,15 +937,16 @@ fn finalize_after_install(
     // If not found during the loop, final fallback: pick newest matching candidate
     if found.is_none() {
         let mut paths = vec![];
-        if let Ok(entries) = fs::read_dir(&desktop_dir) {
-            for e in entries.flatten() {
-                let name_s = e.file_name().to_string_lossy().into_owned();
-                if re.is_match(&name_s) {
+        for desktop_dir in &app_dirs {
+            if let Ok(entries) = fs::read_dir(desktop_dir) {
+                for e in entries.flatten() {
                     let p = e.path();
-                    if let Ok(txt) = fs::read_to_string(&p) {
-                        let (_, _, _, ok) = desktop_file_matches(&txt, app_name, url);
-                        if ok {
-                            paths.push(p);
+                    if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
+                        if let Ok(txt) = fs::read_to_string(&p) {
+                            let (_, _, _, ok) = desktop_file_matches(&txt, app_name, url);
+                            if ok {
+                                paths.push(p);
+                            }
                         }
                     }
                 }
@@ -880,25 +1002,23 @@ fn infer_kind_from_exec(exec: &str) -> AppKind {
     }
 }
 
-// Scan ~/.local/share/applications for an existing matching desktop entry for this app.
+// Scan all application dirs for an existing matching desktop entry for this app.
 fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<PathBuf> {
-    let base = BaseDirs::new()?;
-    let desktop_dir = base.data_dir().join("applications");
-    let re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi|wao)-.*\.desktop$").ok()?;
-
     let mut cands: Vec<DesktopCandidate> = vec![];
-    let entries = fs::read_dir(&desktop_dir).ok()?;
-    for e in entries.flatten() {
-        let name_s = e.file_name().to_string_lossy().into_owned();
-        if re.is_match(&name_s) {
-            let p = e.path();
-            if let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p)) {
-                if let Ok(mt) = meta.modified() {
-                    cands.push(DesktopCandidate {
-                        path: p,
-                        text: txt,
-                        modified: mt,
-                    });
+    for dir in application_dirs() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
+                    if let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p)) {
+                        if let Ok(mt) = meta.modified() {
+                            cands.push(DesktopCandidate {
+                                path: p,
+                                text: txt,
+                                modified: mt,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -951,6 +1071,25 @@ fn policy_dir_for_browser_name(name: &str) -> Option<PathBuf> {
         Some(PathBuf::from("/etc/brave/policies/managed"))
     } else if n.contains("vivaldi") {
         Some(PathBuf::from("/etc/vivaldi/policies/managed"))
+    } else if n.contains("edge") {
+        // Try common Edge locations
+        for p in [
+            "/etc/opt/microsoft/edge/policies/managed",
+            "/etc/opt/edge/policies/managed",
+            "/etc/microsoft/edge/policies/managed",
+        ] {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+        Some(PathBuf::from("/etc/opt/microsoft/edge/policies/managed"))
+    } else if n.contains("opera") {
+        Some(PathBuf::from("/etc/opera/policies/managed"))
+    } else if n.contains("iridium") {
+        Some(PathBuf::from("/etc/iridium-browser/policies/managed"))
+    } else if n.contains("yandex") {
+        Some(PathBuf::from("/etc/yandex-browser/policies/managed"))
     } else {
         None
     }
