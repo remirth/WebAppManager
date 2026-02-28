@@ -9,6 +9,7 @@ use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -135,13 +136,7 @@ fn install_flow(
             .prompt()?
     };
 
-    if has_manifest
-        && browser
-            .policy_dir
-            .as_ref()
-            .map(|d| d.exists())
-            .unwrap_or(false)
-    {
+    if has_manifest && browser.policy_dir.is_some() {
         // We prefer managed policy path when manifest and policy dir present
         if can_write_policy(&browser) {
             eprintln!(
@@ -446,7 +441,20 @@ fn detect_browser() -> Result<Option<Browser>> {
 
 fn can_write_policy(browser: &Browser) -> bool {
     if let Some(dir) = &browser.policy_dir {
-        dir.exists() && nix::unistd::Uid::effective().is_root()
+        // Try to create the directory if it doesn't exist; if this fails with
+        // permission denied, we know elevation is required.
+        if fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        // Try to write a temp file to verify actual write permission
+        let test_path = dir.join(".wao-permcheck.tmp");
+        match fs::write(&test_path, b"{}") {
+            Ok(_) => {
+                let _ = fs::remove_file(&test_path);
+                true
+            }
+            Err(_) => false,
+        }
     } else {
         false
     }
@@ -497,13 +505,23 @@ fn finalize_after_install(
     let desktop_dir = base.data_dir().join("applications");
 
     let deadline = Instant::now() + timeout;
-    let re = Regex::new(&format!(
-        r"^{}.*\.desktop$",
-        regex::escape(&browser.desktop_prefix)
-    ))?;
+    // Real-world desktop entry names look like:
+    // chrome-<appId>-Profile_*.desktop or chromium-... etc.
+    let re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\\.desktop$")?;
 
     let mut found: Option<PathBuf> = None;
+    let spinner = ["-", "\\", "|", "/"];
+    let mut spin_i = 0usize;
+    eprint!("Waiting for desktop entry in {} ", desktop_dir.display());
+    let _ = io::stderr().flush();
     while Instant::now() < deadline {
+        eprint!(
+            "\rWaiting for desktop entry in {} {}",
+            desktop_dir.display(),
+            spinner[spin_i % spinner.len()]
+        );
+        let _ = io::stderr().flush();
+        spin_i = (spin_i + 1) % spinner.len();
         if let Ok(entries) = fs::read_dir(&desktop_dir) {
             for e in entries.flatten() {
                 let name = e.file_name();
@@ -525,8 +543,9 @@ fn finalize_after_install(
         if found.is_some() {
             break;
         }
-        sleep(Duration::from_millis(500));
+        sleep(Duration::from_millis(250));
     }
+    eprintln!("");
 
     // Best-effort shutdown of the browser we spawned
     if let Some(mut child) = browser_child.take() {
