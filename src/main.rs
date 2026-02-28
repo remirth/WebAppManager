@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use directories::{BaseDirs, ProjectDirs};
-use eyre::{eyre, Result, WrapErr};
+use eyre::{Result, WrapErr, eyre};
 use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
 use regex::Regex;
@@ -13,9 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::sleep;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
+mod oxide;
 use url::Url;
 
 // Return all application directories to search for .desktop files
@@ -59,11 +59,21 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
+    /// Trace HTTP fetches (dump response body on errors)
+    #[arg(long, global = true)]
+    trace_fetch: bool,
+
+    /// Trace DevTools protocol (dump CDP HTTP/WS traffic)
+    #[arg(long, global = true)]
+    trace_devtools: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+static TRACE_FETCH: AtomicBool = AtomicBool::new(false);
+static TRACE_DEVTOOLS: AtomicBool = AtomicBool::new(false);
 
 macro_rules! vprintln {
     ($($t:tt)*) => {
@@ -84,6 +94,18 @@ enum Commands {
         /// Use an isolated browser profile for --app window
         #[arg(long, default_value_t = false)]
         isolated_profile: bool,
+        /// Fetch mode for initial HTML: 'client' (reqwest) or 'headless'
+        #[arg(long, value_name = "MODE", default_value = "client")]
+        fetch_mode: String,
+        /// Override DevTools port (e.g., 9222) if a server is already running
+        #[arg(long, value_name = "PORT")]
+        devtools_port: Option<u16>,
+        /// Interactive mode: headful auth before manifest detection
+        #[arg(long, default_value_t = false)]
+        interactive: bool,
+        /// Timeout in seconds for manifest discovery via browser (default 20)
+        #[arg(long, value_name = "SECONDS", default_value_t = 20)]
+        manifest_timeout: u64,
     },
     Launch {
         name: Option<String>,
@@ -123,7 +145,8 @@ struct Registry {
     apps: BTreeMap<String, AppEntry>, // key: lowercased name
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     color_eyre::install().ok(); // no-op if unavailable
     let cli = Cli::parse();
     // Auto-enable verbose when built in debug or when WAO_DEV/WAO_VERBOSE env is set
@@ -146,6 +169,8 @@ fn main() -> Result<()> {
         cli.verbose || env_verbose || env_dev || dev_build,
         Ordering::Relaxed,
     );
+    TRACE_FETCH.store(cli.trace_fetch, Ordering::Relaxed);
+    TRACE_DEVTOOLS.store(cli.trace_devtools, Ordering::Relaxed);
     if VERBOSE.load(Ordering::Relaxed) {
         eprintln!(
             "[wao] Verbose mode enabled (dev_build={}, env_dev={}, env_verbose={}, cli={})",
@@ -158,19 +183,37 @@ fn main() -> Result<()> {
             timeout,
             name,
             isolated_profile,
-        } => install_flow(url, timeout, name, isolated_profile)?,
-        Commands::Launch { name } => launch_flow(name)?,
-        Commands::List => list_flow()?,
-        Commands::Remove { name } => remove_flow(name)?,
+            fetch_mode,
+            devtools_port,
+            interactive,
+            manifest_timeout,
+        } => install_flow(
+            url,
+            timeout,
+            name,
+            isolated_profile,
+            fetch_mode,
+            devtools_port,
+            interactive,
+            manifest_timeout,
+        )
+        .await?,
+        Commands::Launch { name } => launch_flow(name).await?,
+        Commands::List => list_flow().await?,
+        Commands::Remove { name } => remove_flow(name).await?,
     }
     Ok(())
 }
 
-fn install_flow(
+async fn install_flow(
     url_opt: Option<String>,
     timeout_secs: u64,
     name_opt: Option<String>,
     isolated_profile: bool,
+    fetch_mode: String,
+    devtools_port_cli: Option<u16>,
+    interactive: bool,
+    manifest_timeout: u64,
 ) -> Result<()> {
     let url = match url_opt {
         Some(u) => u,
@@ -179,18 +222,7 @@ fn install_flow(
     let url = normalize_url(&url)?;
     vprintln!("Install requested for URL: {}", url);
 
-    let client = http_client();
-    // Fetch HTML once and reuse (strict; bubble up failures)
-    let html = client
-        .get(&url)
-        .send()
-        .wrap_err("GET page")?
-        .error_for_status()
-        .wrap_err("HTTP status")?
-        .text()
-        .wrap_err("read body")?;
-
-    // Detect browser
+    // Detect browser first to build UA
     let browser =
         detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
     eprintln!(
@@ -200,8 +232,67 @@ fn install_flow(
     );
     vprintln!("Policy dir: {:?}", browser.policy_dir);
 
+    let ua = make_user_agent(&browser);
+    vprintln!("UA: {}", ua);
+    let client = http_client(&ua);
+    let html = if fetch_mode == "headless" {
+        vprintln!("Using headless fetch mode");
+        match devtools_headless_fetch_html(&browser, &url, None).await {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!(
+                    "Chromiumoxide headless failed ({}). Falling back to dump-dom headless.",
+                    e
+                );
+                headless_fetch_html(&browser, &url).await?
+            }
+        }
+    } else {
+        match fetch_page_html(&client, &url) {
+            Ok(t) => t,
+            Err(e) => {
+                let is_403 = e.to_string().contains("HTTP status: 403");
+                if is_403 {
+                    eprintln!(
+                        "Client fetch returned 403 ({}). Falling back to chromiumoxide headless.",
+                        e
+                    );
+                    match devtools_headless_fetch_html(&browser, &url, None).await {
+                        Ok(h) => h,
+                        Err(e2) => {
+                            eprintln!(
+                                "Chromiumoxide headless failed ({}). Falling back to dump-dom headless.",
+                                e2
+                            );
+                            headless_fetch_html(&browser, &url).await?
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "Client fetch failed ({}). Falling back to dump-dom headless.",
+                        e
+                    );
+                    headless_fetch_html(&browser, &url).await?
+                }
+            }
+        }
+    };
+
     // Check manifest using cached HTML
-    let manifest = discover_manifest_from_html(&client, &url, &html).ok();
+    let mut manifest = discover_manifest_from_html(&client, &url, &html).ok();
+    // Check default /manifest.json first (fast-path)
+    if manifest.is_none() && let Ok(mi) = try_fetch_default_manifest(&client, &url) {
+        manifest = Some(mi);
+    }
+
+    if manifest.is_none() && interactive {
+        manifest = interactive_extract_manifest(&browser, &url, manifest_timeout).await;
+    }
+
+    if manifest.is_none() && !interactive {
+        manifest = devtools_fetch_manifest_json(&browser, &url, devtools_port_cli, manifest_timeout).await.ok();
+    }
+    // Final fallback: no manifest found; proceed without managed install
     let has_manifest = manifest.is_some();
     vprintln!("Manifest detected: {}", has_manifest);
 
@@ -307,7 +398,9 @@ fn install_flow(
         } else {
             // Verify that we truly cannot write the policy dir and ask for elevation
             let Some(dir) = browser.policy_dir.as_ref() else {
-                unreachable!("policy_dir should be Some when has_manifest && policy_dir.is_some() was true");
+                unreachable!(
+                    "policy_dir should be Some when has_manifest && policy_dir.is_some() was true"
+                );
             };
             eprintln!(
                 "Managed install requires root write access to {}",
@@ -375,7 +468,7 @@ fn install_flow(
     Ok(())
 }
 
-fn launch_flow(name_opt: Option<String>) -> Result<()> {
+async fn launch_flow(name_opt: Option<String>) -> Result<()> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         return Err(eyre!("No registry at {}", reg_path.display()));
@@ -419,7 +512,7 @@ fn launch_flow(name_opt: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn list_flow() -> Result<()> {
+async fn list_flow() -> Result<()> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         println!("No apps installed.");
@@ -441,7 +534,7 @@ fn list_flow() -> Result<()> {
     Ok(())
 }
 
-fn remove_flow(name_opt: Option<String>) -> Result<()> {
+async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         return Err(eyre!("Registry not found"));
@@ -511,20 +604,186 @@ fn normalize_url(input: &str) -> Result<String> {
     }
 }
 
-fn http_client() -> Client {
+fn http_client(ua: &str) -> Client {
     let mut headers = HeaderMap::new();
     headers.insert(
         USER_AGENT,
-        HeaderValue::from_static(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-             (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-        ),
+        HeaderValue::from_str(ua).unwrap_or_else(|_| HeaderValue::from_static(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+        )),
     );
     Client::builder()
+        .cookie_store(true)
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .expect("client")
+}
+
+fn make_user_agent(browser: &Browser) -> String {
+    // Try to extract version from '<name> <version>' output
+    let output = Command::new(&browser.exe).arg("--version").output().ok();
+    let ver = output
+        .as_ref()
+        .and_then(|o| {
+            if o.status.success() {
+                Some(String::from_utf8_lossy(&o.stdout).to_string())
+            } else {
+                None
+            }
+        })
+        .and_then(|s| {
+            s.split_whitespace()
+                .find(|t| {
+                    t.chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                })
+                .map(|t| t.to_string())
+        })
+        .unwrap_or_else(|| "121.0.0.0".to_string());
+    // Build a Chromium UA
+    format!(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
+        ver
+    )
+}
+
+fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
+    // Accept-Language from environment
+    let al = std::env::var("LC_ALL")
+        .ok()
+        .or_else(|| std::env::var("LANG").ok())
+        .and_then(|l| {
+            let lang = l.split('.').next().unwrap_or("");
+            if lang.is_empty() {
+                None
+            } else {
+                let parts: Vec<_> = lang.split('_').collect();
+                let tag = if parts.len() == 2 {
+                    format!("{}-{}", parts[0], parts[1])
+                } else {
+                    parts[0].to_string()
+                };
+                Some(format!("{},en;q=0.9", tag))
+            }
+        })
+        .unwrap_or_else(|| "en-US,en;q=0.9".to_string());
+
+    // Build request with more browser-like headers
+    let req = client
+        .get(url)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        )
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Accept-Language", al)
+        .header("Referer", url);
+
+    let resp = req.send().wrap_err("GET page")?;
+    let status = resp.status();
+    if !status.is_success() {
+        if TRACE_FETCH.load(Ordering::Relaxed) {
+            // Attempt to read body for debugging
+            let body = resp.text().unwrap_or_default();
+            let preview = if body.len() > 2048 {
+                format!("{}…", &body[..2048])
+            } else {
+                body
+            };
+            eprintln!("[trace-fetch] Status: {}", status);
+            eprintln!("[trace-fetch] Body preview:\n{}", preview);
+        }
+        return Err(eyre!("HTTP status: {}", status));
+    }
+    let text = resp.text().wrap_err("read body")?;
+    Ok(text)
+}
+
+fn is_challenge_page(html: &str) -> bool {
+    let h = html.to_ascii_lowercase();
+    h.contains("just a moment")
+        || h.contains("enable javascript and cookies")
+        || h.contains("cf_chl_opt")
+        || h.contains("challenge-error-text")
+}
+
+async fn headless_fetch_html(browser: &Browser, url: &str) -> Result<String> {
+    // Use /tmp to avoid long-term bloat; reuse per-host directory
+    let tmp_root = PathBuf::from("/tmp")
+        .join("webappopener")
+        .join("headless_fetch");
+    fs::create_dir_all(&tmp_root)?;
+    let parsed = Url::parse(url)?;
+    let host = parsed.host_str().unwrap_or("site");
+    let prof = tmp_root.join(host);
+    fs::create_dir_all(&prof)?;
+
+    // One attempt headless; if challenge detected, warm cookies via a short normal run,
+    // then try headless again using the same profile dir.
+    let run_dump = |profile: &Path| -> Result<String> {
+        let try_run = |use_new: bool| -> Result<String> {
+            let mut cmd = Command::new(&browser.exe);
+            cmd.arg(if use_new { "--headless=" } else { "--headless" })
+                .arg("--disable-gpu")
+                .arg("--disable-dev-shm-usage")
+                .arg("--disable-blink-features=AutomationControlled")
+                .arg("--no-sandbox")
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .arg("--virtual-time-budget=10000")
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .arg("--dump-dom")
+                .arg(url);
+            let output = cmd.output().wrap_err("headless browser fetch")?;
+            if !output.status.success() {
+                return Err(eyre!("status {}", output.status));
+            }
+            let html = String::from_utf8_lossy(&output.stdout).to_string();
+            if html.trim().is_empty() {
+                return Err(eyre!("empty output"));
+            }
+            Ok(html)
+        };
+        match try_run(true) {
+            Ok(h) => Ok(h),
+            Err(_) => try_run(false),
+        }
+    };
+
+    let html = run_dump(&prof)?;
+    if !is_challenge_page(&html) {
+        return Ok(html);
+    }
+
+    // Warm cookies in a visible short run
+    let mut child = Command::new(&browser.exe)
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg("--no-sandbox")
+        .arg(format!("--user-data-dir={}", prof.display()))
+        .arg(url)
+        .spawn()
+        .wrap_err("warm cookie browser run")?;
+    // wait ~6 seconds
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Try headless again
+    let html2 = run_dump(&prof)?;
+    Ok(html2)
+}
+
+async fn devtools_headless_fetch_html(
+    browser: &Browser,
+    url: &str,
+    _port_override: Option<u16>,
+) -> Result<String> {
+    oxide::co_fetch_html(url, browser.exe.clone(), &[]).await
 }
 
 #[derive(Debug, Clone, Default)]
@@ -571,10 +830,74 @@ fn discover_manifest_from_html(
         return Err(eyre!("Manifest missing name/short_name"));
     }
 
-    Ok(ManifestInfo {
-        name,
-        short_name,
-    })
+    Ok(ManifestInfo { name, short_name })
+}
+
+// Attempt to fetch /manifest.json directly at site root
+fn try_fetch_default_manifest(client: &Client, page_url: &str) -> Result<ManifestInfo> {
+    let mut base = Url::parse(page_url)?;
+    base.set_path("/manifest.json");
+    base.set_query(None);
+    let resp = client
+        .get(base.as_str())
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let v: serde_json::Value = serde_json::from_str(&resp)?;
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let short_name = v
+        .get("short_name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Ok(ManifestInfo { name, short_name })
+}
+
+async fn interactive_extract_manifest(
+    browser: &Browser,
+    url: &str,
+    manifest_timeout: u64,
+) -> Option<ManifestInfo> {
+    eprintln!("Interactive mode: opening browser so you can sign in.");
+    eprintln!("A window will appear; complete authentication if needed, then return here.");
+    let _ =
+        Text::new("Press ENTER here after you have signed in and the page looks ready...").prompt();
+    let (final_url, href) = oxide::co_interactive_find_manifest(url, browser.exe.clone(), manifest_timeout)
+        .await
+        .ok()?;
+    let base = Url::parse(&final_url).ok()?;
+    let manifest_url = base.join(&href).ok()?;
+    let text = oxide::co_fetch_manifest_json(manifest_url.as_str(), browser.exe.clone(), &[])
+        .await
+        .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let short_name = v
+        .get("short_name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    Some(ManifestInfo { name, short_name })
+}
+
+async fn devtools_fetch_manifest_json(
+    browser: &Browser,
+    page_url: &str,
+    _port_override: Option<u16>,
+    manifest_timeout: u64,
+) -> Result<ManifestInfo> {
+    let (final_url, href) = devtools_extract_manifest_href(browser, page_url, None, manifest_timeout).await?;
+    let base = Url::parse(&final_url).unwrap_or_else(|_| Url::parse(page_url).unwrap());
+    let manifest_url = base.join(&href).wrap_err("resolve manifest href")?;
+    let body = oxide::co_fetch_manifest_json(manifest_url.as_str(), browser.exe.clone(), &[]).await?;
+    let v: serde_json::Value = serde_json::from_str(&body).wrap_err("parse manifest json")?;
+    let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+    let short_name = v.get("short_name").and_then(|x| x.as_str()).map(|s| s.to_string());
+    Ok(ManifestInfo { name, short_name })
 }
 
 fn guess_title_from_html(html: &str) -> Option<String> {
@@ -587,11 +910,7 @@ fn guess_title_from_html(html: &str) -> Option<String> {
         .collect::<String>()
         .trim()
         .to_string();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title)
-    }
+    if title.is_empty() { None } else { Some(title) }
 }
 
 fn detect_browser() -> Result<Option<Browser>> {
@@ -904,7 +1223,11 @@ fn finalize_after_install(
                         && let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p))
                         && let Ok(mt) = meta.modified()
                     {
-                        cands.push(DesktopCandidate { path: p, text: txt, modified: mt });
+                        cands.push(DesktopCandidate {
+                            path: p,
+                            text: txt,
+                            modified: mt,
+                        });
                     }
                 }
             }
@@ -952,7 +1275,7 @@ fn finalize_after_install(
                 }
             }
         }
-        sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(250));
     }
     pb.finish_and_clear();
 
@@ -973,7 +1296,9 @@ fn finalize_after_install(
                         && let Ok(txt) = fs::read_to_string(&p)
                     {
                         let (_, _, _, ok) = desktop_file_matches(&txt, app_name, url);
-                        if ok { paths.push(p); }
+                        if ok {
+                            paths.push(p);
+                        }
                     }
                 }
             }
@@ -1039,7 +1364,11 @@ fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<Path
                     && let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p))
                     && let Ok(mt) = meta.modified()
                 {
-                    cands.push(DesktopCandidate { path: p, text: txt, modified: mt });
+                    cands.push(DesktopCandidate {
+                        path: p,
+                        text: txt,
+                        modified: mt,
+                    });
                 }
             }
         }
@@ -1383,7 +1712,10 @@ fn shlex_split(cmd: &str) -> Result<Vec<String>> {
 
 // Predicate used by finalize/install to decide if a desktop entry matches the app
 fn desktop_file_matches(txt: &str, app_name: &str, url: &str) -> (bool, bool, bool, bool) {
-    assert!(!app_name.trim().is_empty(), "expected_name must be non-empty");
+    assert!(
+        !app_name.trim().is_empty(),
+        "expected_name must be non-empty"
+    );
     assert!(!url.trim().is_empty(), "expected_url must be non-empty");
 
     // Name can be localized: Name[xx]=, so allow both
@@ -1523,7 +1855,6 @@ fn select_desktop_entry<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
 
     // Helper to write a desktop file
     fn write_desktop(path: &Path, name: &str, exec: &str, extra: &str) -> Result<()> {
@@ -1555,7 +1886,7 @@ mod tests {
         let start_time = SystemTime::now();
 
         // Give the finalize loop a moment, then create the new matching desktop
-        sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(200));
         let new_path = apps_dir.join("chrome-new-Profile_1.desktop");
         write_desktop(
             &new_path,
@@ -1647,4 +1978,12 @@ StartupWMClass=crx_mjoklplbddabcmpepnokjaffbmgbkkgg
         assert_eq!(arr2.len(), 2);
         Ok(())
     }
+}
+async fn devtools_extract_manifest_href(
+    browser: &Browser,
+    url: &str,
+    _port_override: Option<u16>,
+    manifest_timeout: u64,
+) -> Result<(String, String)> {
+    oxide::co_find_manifest_href(url, browser.exe.clone(), &[], manifest_timeout).await
 }
