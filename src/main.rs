@@ -321,6 +321,51 @@ fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
     url.to_string()
 }
 
+/// Prompts user about policy duplicates and returns true to proceed.
+async fn confirm_policy_duplicates(dups: &[(PathBuf, usize)]) -> Result<bool> {
+    eprintln!("Found existing policy entries for this URL in:");
+    for (p, count) in dups {
+        eprintln!(
+            " - {} ({} match{})",
+            p.display(),
+            count,
+            if *count == 1 { "" } else { "es" }
+        );
+    }
+    Ok(Confirm::new("Proceed with reinstall via managed policy?")
+        .with_default(true)
+        .prompt()?)
+}
+
+/// Checks for and handles policy duplicates.
+async fn check_and_handle_duplicates(
+    browser: &Browser,
+    install_url: &str,
+) -> Result<()> {
+    if let Some(dir) = &browser.policy_dir {
+        let dups = find_policy_duplicates(dir, install_url).await?;
+        if !dups.is_empty() && !confirm_policy_duplicates(&dups).await? {
+            return Err(eyre!("User cancelled managed install"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the managed app name from manifest or falls back to provided name.
+fn resolve_managed_name(app_name: &str, manifest: Option<&ManifestInfo>) -> String {
+    let managed_name = manifest
+        .and_then(|m| m.name.clone().or(m.short_name.clone()))
+        .unwrap_or_else(|| app_name.to_string());
+
+    if managed_name != app_name {
+        eprintln!(
+            "Managed install uses manifest name '{}'; overriding provided name '{}'.",
+            managed_name, app_name
+        );
+    }
+    managed_name
+}
+
 /// Performs managed policy installation.
 async fn perform_managed_install(
     browser: &Browser,
@@ -332,27 +377,7 @@ async fn perform_managed_install(
     eprintln!("Valid manifest found. Installing via managed policy (WebAppInstallForceList).");
     vprintln!("Proceeding with managed install and waiting up to {}s", timeout_secs);
 
-    // Check for duplicates
-    if let Some(dir) = &browser.policy_dir {
-        let dups = find_policy_duplicates(dir, install_url).await?;
-        if !dups.is_empty() {
-            eprintln!("Found existing policy entries for this URL in:");
-            for (p, count) in &dups {
-                eprintln!(
-                    " - {} ({} match{})",
-                    p.display(),
-                    count,
-                    if *count == 1 { "" } else { "es" }
-                );
-            }
-            if !Confirm::new("Proceed with reinstall via managed policy?")
-                .with_default(true)
-                .prompt()?
-            {
-                return Err(eyre!("User cancelled managed install"));
-            }
-        }
-    }
+    check_and_handle_duplicates(browser, install_url).await?;
 
     let child = managed_install(
         browser,
@@ -362,17 +387,7 @@ async fn perform_managed_install(
     )
     .await?;
 
-    // Use manifest-provided name if available
-    let managed_name = manifest
-        .and_then(|m| m.name.clone().or(m.short_name.clone()))
-        .unwrap_or_else(|| app_name.to_string());
-
-    if managed_name != app_name {
-        eprintln!(
-            "Managed install uses manifest name '{}'; overriding provided name '{}'.",
-            managed_name, app_name
-        );
-    }
+    let managed_name = resolve_managed_name(app_name, manifest);
 
     let entry = finalize_after_install(
         browser,
