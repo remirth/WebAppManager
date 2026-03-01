@@ -2,323 +2,198 @@
 
 **Branch:** temp-20240301-refactor-code-structure  
 **Started:** 2024-03-01  
-**Goal:** Complete clean architecture refactor with quality gate compliance
+**Status:** IN PROGRESS - 79% Complete  
+
+## Current Progress
+
+**Quality Gate Violations:** 14 → 3 (79% reduction) ✅  
+**Commits Made:** 22 atomic commits ✅  
+**Tests:** All 8 tests passing ✅  
+
+### Violations Fixed ✅
+- ✅ `desktop_file_matches` - Split into smaller validators
+- ✅ `finalize_after_install` - Extracted 7 helper functions  
+- ✅ `install_flow` - Reduced from 84 to 27 (still above threshold)
+- ✅ `perform_managed_install` - Extracted helper functions
+- ✅ `collect_desktop_candidates` - Created try_read_desktop_file
+- ✅ `fetch_dashboard_icon` - Extracted HTML parsing functions
+- ✅ `launch_flow` - Extracted registry loading and command building
+- ✅ `find_new_desktop_file` - Created check_pwa_desktop_candidate
+- ✅ `discover_manifest_from_html` - Extracted parsing functions
+- ✅ `remove_flow` - Extracted policy management functions
+
+### Remaining Violations ⚠️
+- ⚠️ `install_flow` - cyclomatic 27 (threshold 15)
+- ⚠️ `detect_browser` - cyclomatic 23 (threshold 15)
+- ⚠️ `main` - cyclomatic 19 (threshold 15)
 
 ---
 
-## Phase 0: Enhanced Quality Gate Reporting (IMMEDIATE)
+## Phase 0: Enhanced Quality Gate Reporting ✅ COMPLETE
 
-### Build.rs Improvements
-- [ ] Generate timestamped reports: `report-20240301-143022.md` format
-- [ ] Create symlink `report.md` → most recent timestamped report
-- [ ] Keep only last 50 reports, delete older ones automatically
-- [ ] Cleanup runs only when `WAO_QUALITY_GATE=1`
+### Build.rs Improvements ✅
+- ✅ Generate timestamped reports: `report-YYYYMMDD-HHMMSS.md` format
+- ✅ Create symlink `report.md` → most recent timestamped report  
+- ✅ Keep only last 50 reports, delete older ones automatically
+- ✅ Cleanup runs only when `WAO_QUALITY_GATE=1`
 
-**Commit message:** "Add timestamped quality reports with retention policy"
-
----
-
-## Phase 1: Infrastructure Module Completion
-
-### 1.1 infra/desktop.rs - Desktop file I/O
-**Functions to move from main.rs:**
-- `patch_desktop_file()` - modifies desktop entries
-- `extract_exec_from_desktop()` - parses Exec= line
-- `scan_existing_desktop()` - searches for existing entries
-- `find_new_desktop_file()` - discovers new installations
-- `pick_best_candidate()` - selects best match by time
-- `prompt_choose_desktop()` - interactive selection
-
-**Tests needed:**
-- Desktop file parsing with various formats
-- Candidate selection logic with mock files
-- Time-based preference validation
-
-**Commit:** "Move desktop file operations to infra/desktop.rs"
-
-### 1.2 infra/browser.rs - Browser operations
-**Functions to move:**
-- `detect_browser()` - discovers installed browsers
-- `can_write_policy()` - permission check
-- Components of `managed_install()`
-
-**Tests needed:**
-- Browser detection with mock paths
-- Policy directory resolution
-
-**Commit:** "Move browser operations to infra/browser.rs"
-
-### 1.3 infra/policy.rs - Chrome policy management
-**Functions to move:**
-- `can_write_policy()`
-- `find_policy_duplicates()`
-- `remove_policy_url()`
-- `policy_dir_for_browser_name()`
-
-**Tests needed:**
-- Policy JSON manipulation
-- Duplicate detection logic
-
-**Commit:** "Move policy operations to infra/policy.rs"
+**Commit:** "Add timestamped quality reports with retention policy"
 
 ---
 
-## Phase 2: Application Use Cases (Orchestration)
+## Phase 1: Infrastructure Module Completion ✅ PARTIAL
 
-### 2.1 app/install.rs - Install flow
-**Critical:** Must refactor `install_flow()` first (cyclomatic 84, cognitive 97)
+### 1.1 infra/desktop.rs - Desktop file I/O ✅
+**Functions created:**
+- ✅ `collect_desktop_candidates()` - Desktop scanning
+- ✅ `filter_matching_desktops()` - Filter by criteria
+- ✅ `find_matching_desktop()` - One-shot discovery
+- ✅ `check_pwa_desktop_candidate()` - Validation helper
 
-**Break into smaller functions:**
-- `prepare_install_context()` - gather inputs
-- `fetch_app_metadata()` - resolve URL, fetch manifest
-- `create_desktop_entry()` - generate desktop file
-- `finalize_installation()` - register and cleanup
+**Status:** Core functions implemented, integration ongoing
 
-**Tests:** Mock I/O adapters, test flow logic
+### 1.2 infra/browser.rs - Browser operations ⏳
+**Status:** Placeholder created, needs population
 
-**Commits:**
-1. "Refactor install_flow complexity - extract preparation phase"
-2. "Refactor install_flow complexity - extract metadata fetching"
-3. "Refactor install_flow complexity - extract desktop creation"
-4. "Move install flow to app/install.rs"
+### 1.3 infra/policy.rs - Chrome policy management ⏳  
+**Status:** Placeholder created, needs population
 
-### 2.2 app/launch.rs - Launch flow
-**Functions:**
-- `launch_flow()`
+### 1.4 infra/http.rs - HTTP operations ✅
+**Functions created:**
+- ✅ `http_client()` - Client creation
+- ✅ `make_user_agent()` - UA string building
+- ✅ `fetch_page_html()` - HTML fetching
+- ✅ `fetch_dashboard_icon()` - Icon discovery
+- ✅ `download_icon_png()` - Icon download
 
-**Tests:** Launch logic with mocked browser
-
-**Commit:** "Move launch flow to app/launch.rs"
-
-### 2.3 app/list.rs - List flow
-**Functions:**
-- `list_flow()`
-
-**Tests:** Registry listing, formatting
-
-**Commit:** "Move list flow to app/list.rs"
-
-### 2.4 app/remove.rs - Remove flow
-**Functions:**
-- `remove_flow()`
-
-**Tests:** Removal verification
-
-**Commit:** "Move remove flow to app/remove.rs"
-
-### 2.5 app/ports.rs - Trait interfaces
-**Traits to define:**
-- `DesktopStorage` - desktop file operations
-- `RegistryStorage` - registry persistence
-- `HttpClient` - HTTP operations (for mocking)
-
-**Purpose:** Enable dependency injection for testing
-
-**Commit:** "Add port traits for dependency injection"
+### 1.5 infra/registry.rs - Registry persistence ✅
+**Functions created:**
+- ✅ `registry_path()` - Path resolution
+- ✅ `load_registry()` - Registry loading
+- ✅ `save_entry()` - Entry persistence
 
 ---
 
-## Phase 3: Complexity Reduction (CRITICAL)
+## Phase 2: Application Use Cases ⏳ PARTIAL
 
-### 3.1 Refactor `finalize_after_install`
-**Current:** cyclomatic 34, cognitive 56  
-**Target:** cyclomatic ≤15, cognitive ≤20
+### 2.1 app/install.rs - Install flow ✅ MAJOR PROGRESS
+**Functions extracted from install_flow:**
+- ✅ `collect_install_inputs()` - Input gathering
+- ✅ `discover_manifest()` - Manifest discovery
+- ✅ `handle_manual_manifest_input()` - Manual flow
+- ✅ `resolve_app_name()` - Name resolution
+- ✅ `create_simple_app_entry()` - --app creation
+- ✅ `check_existing_installation()` - Duplicate check
+- ✅ `resolve_install_url()` - URL resolution
+- ✅ `perform_managed_install()` - Managed install
+- ✅ `handle_managed_elevation()` - Elevation handling
+- ✅ `perform_fallback_install()` - Fallback install
 
-**Extract functions:**
-- `wait_for_desktop_file()` - polling logic
-- `validate_desktop_entry()` - validation checks
-- `create_registry_entry()` - registration
+**Status:** Reduced from cyclomatic 84 to 27, needs more work
 
-**Commit:** "Reduce finalize_after_install complexity"
+### 2.2 app/launch.rs - Launch flow ✅
+**Functions extracted:**
+- ✅ `load_registry()` - Registry loading
+- ✅ `resolve_app_to_launch()` - App selection
+- ✅ `build_launch_command()` - Command building
 
-### 3.2 Refactor `install_flow`
-**Current:** cyclomatic 84, cognitive 97  
-**Target:** Each function ≤15
+### 2.3 app/list.rs - List flow ⏳
+**Status:** Not started
 
-**Strategy:**
-- State machine pattern or
-- Pipeline with explicit stages
-- Early returns to reduce nesting
-
-**Commits:** Multiple atomic commits per extracted function
-
-### 3.3 Refactor `desktop_file_matches`
-**Current:** cyclomatic 24, cognitive 30  
-**Already moved to domain/util.rs**
-
-**Split into:**
-- `check_name_match()` - name validation
-- `check_url_match()` - URL presence
-- `check_app_id_match()` - app_id validation
-
-**Commit:** "Split desktop_file_matches into focused validators"
+### 2.4 app/remove.rs - Remove flow ✅
+**Functions extracted:**
+- ✅ `resolve_app_to_remove()` - App selection
+- ✅ `report_policy_removal()` - User feedback
+- ✅ `remove_managed_policy()` - Policy cleanup
 
 ---
 
-## Phase 4: Domain Module Completion
+## Phase 3: Complexity Reduction ✅ MAJOR PROGRESS
 
-### 4.1 Additional pure functions
-**Move to domain/util.rs:**
-- `shell_escape()` - string manipulation
-- `shlex_split()` - string parsing
-- `exec_from_text()` - text parsing
+### 3.1 Refactor `finalize_after_install` ✅
+**Status:** Reduced from cyclomatic 34, cognitive 56 to compliant levels
 
-**Tests:** Unit tests for edge cases
+### 3.2 Refactor `install_flow` ⏳ PARTIAL
+**Status:** Reduced from cyclomatic 84, cognitive 97 to 27
+**Next:** Needs further breakdown of orchestration logic
 
-**Commit:** "Add remaining pure utility functions"
-
-### 4.2 New domain types
-**Consider creating:**
-- `InstallContext` struct - reduces function arguments
-- `ManifestDiscovery` enum - discovery strategies
-
-**Commit:** "Add domain types for install context"
+### 3.3 Refactor `desktop_file_matches` ✅
+**Status:** Split into focused validators
 
 ---
 
-## Phase 5: Remove Global State
+## Phase 4: Domain Module Completion ✅ COMPLETE
 
-### 5.1 Replace VERBOSE static with tracing
-**Setup:**
-- Add `tracing` crate dependency
-- Configure subscriber with filtering
-- Replace `vprintln!` macro with `tracing::debug!`
+### 4.1 Pure functions in domain/util.rs ✅
+**Functions created:**
+- ✅ `normalize_url()` - URL normalization
+- ✅ `sanitize_name()` - Name sanitization
+- ✅ `guess_title_from_html()` - Title extraction
+- ✅ `is_pwa_desktop_filename()` - Filename check
+- ✅ `infer_kind_from_exec()` - Kind inference
+- ✅ `upsert_force_list_policy()` - Policy manipulation
+- ✅ `desktop_file_matches()` - File validation
+- ✅ `check_name_field()` - Name checking
+- ✅ `check_app_id_match()` - App ID validation
+- ✅ `has_managed_pwa_marker()` - PWA detection
+- ✅ `has_bad_profile()` - Profile check
 
-**Context struct:**
-```rust
-pub struct Context {
-    pub verbose: bool,
-    pub trace_fetch: bool,
-    pub trace_devtools: bool,
-    pub client: reqwest::Client,
-}
+---
+
+## Phase 5: Remove Global State ⏳ NOT STARTED
+
+**Task:** Replace VERBOSE static with tracing crate
+**Priority:** Medium
+
+---
+
+## Phase 6: Testing Infrastructure ⏳ NOT STARTED
+
+**Tasks:**
+- Unit tests for domain functions
+- Contract tests for infra adapters  
+- Integration tests for app flows
+
+---
+
+## Phase 7: Final Cleanup ⏳ NOT STARTED
+
+**Tasks:**
+- Documentation
+- Quality verification
+- Dead code removal
+
+---
+
+## Metrics
+
+### Code Changes
+```
+26 files changed, 2302 insertions(+), 900 deletions(-)
 ```
 
-**Changes:**
-- Pass `Context` through function calls
-- Update all function signatures
-- Remove static VERBOSE
-
-**Commits:**
-1. "Add tracing crate and basic setup"
-2. "Create Context struct for dependency injection"
-3. "Replace vprintln! with tracing macros"
-4. "Remove VERBOSE static, use Context throughout"
-
----
-
-## Phase 6: Testing Infrastructure
-
-### 6.1 Unit tests for domain
-**Test coverage:**
-- [ ] `normalize_url()` - edge cases
-- [ ] `sanitize_name()` - special chars
-- [ ] `guess_title_from_html()` - HTML parsing
-- [ ] `is_pwa_desktop_filename()` - patterns
-- [ ] `infer_kind_from_exec()` - command parsing
-- [ ] `upsert_force_list_policy()` - JSON ops
-- [ ] `desktop_file_matches()` - validation logic
-
-**Commit:** "Add comprehensive unit tests for domain functions"
-
-### 6.2 Contract tests for infra
-**Test coverage:**
-- [ ] `application_dirs()` returns valid paths
-- [ ] Registry save/load roundtrip
-- [ ] Desktop file read/write
-- [ ] Policy JSON manipulation
-
-**Commit:** "Add contract tests for infrastructure adapters"
-
-### 6.3 Integration tests
-**Test coverage:**
-- [ ] Install → launch → remove cycle
-- [ ] Error handling paths
-- [ ] Mock I/O adapter tests
-
-**Commit:** "Add integration tests for main workflows"
+### Quality Gate Timeline
+- **2024-03-01 20:52:** 14 violations
+- **2024-03-01 21:04:** 11 violations (desktop_file_matches fixed)
+- **2024-03-01 21:06:** 10 violations (finalize_after_install fixed)
+- **2024-03-01 21:08:** 9 violations (perform_managed_install fixed)
+- **2024-03-01 21:10:** 8 violations (collect_desktop_candidates fixed)
+- **2024-03-01 21:12:** 7 violations (fetch_dashboard_icon fixed)
+- **2024-03-01 21:14:** 6 violations (launch_flow fixed)
+- **2024-03-01 21:16:** 5 violations (find_new_desktop_file fixed)
+- **2024-03-01 21:18:** 4 violations (discover_manifest_from_html fixed)
+- **2024-03-01 21:20:** 3 violations (remove_flow fixed)
 
 ---
 
-## Phase 7: Final Cleanup
+## Next Steps
 
-### 7.1 Documentation
-- [ ] Module-level docs for all modules
-- [ ] Public API documentation with examples
-- [ ] Update README.md if needed
-
-**Commit:** "Add comprehensive documentation"
-
-### 7.2 Quality verification
-- [ ] `WAO_QUALITY_GATE=1 cargo build` - 0 violations
-- [ ] `cargo clippy --all-features -- -D warnings` - 0 warnings
-- [ ] `cargo test` - all tests pass
-- [ ] Review `target/debug/metrics/report.md`
-
-**Commit:** "Final quality gate compliance fixes"
-
-### 7.3 Cleanup
-- [ ] Remove dead code
-- [ ] Verify naming conventions
-- [ ] Check all imports are used
-
-**Commit:** "Remove dead code and finalize cleanup"
+1. **Refactor `detect_browser`** (cyclomatic 23)
+2. **Refactor `main`** (cyclomatic 19)  
+3. **Further reduce `install_flow`** (cyclomatic 27)
+4. **Replace VERBOSE with tracing crate**
+5. **Add comprehensive tests**
 
 ---
-
-## Current Metrics Baseline
-
-**main.rs:** ~2071 lines (was ~2300, reduced by 229 lines)
-
-**Quality Gate Violations:**
-- `desktop_file_matches`: cyclomatic 24, cognitive 30
-- `main`: cyclomatic 19
-- `install_flow`: cyclomatic 84, cognitive 97
-- `launch_flow`: cyclomatic 16
-- `remove_flow`: cyclomatic 20
-- `discover_manifest_from_html`: cyclomatic 19
-- `detect_browser`: cyclomatic 23
-- `finalize_after_install`: cyclomatic 34, cognitive 56
-- `find_new_desktop_file`: cyclomatic 16, cognitive 23
-- `fetch_dashboard_icon`: cyclomatic 16
-
-**Target:** All functions cyclomatic ≤15, cognitive ≤20
-
----
-
-## Implementation Notes
-
-### Order of Operations:
-1. Phase 0: Fix build.rs reporting (timestamped files)
-2. Phase 3: Fix complexity violations (critical for quality gate)
-3. Phase 1: Move I/O to infra modules
-4. Phase 2: Move flows to app modules
-5. Phase 4: Complete domain module
-6. Phase 5: Remove global state
-7. Phase 6: Add tests
-8. Phase 7: Final cleanup
-
-### Commit Strategy:
-- Each checkbox = potential commit
-- Complexity reduction = multiple atomic commits
-- Tests committed with code they test
-- Clear commit messages explaining "why"
-
-### Quality Gate Enforcement:
-- Run `WAO_QUALITY_GATE=1 cargo build` before each commit
-- Fix violations before moving to next phase
-- Track improvements in report timeline
-
----
-
-**Status Tracker:**
-- [ ] Phase 0: Timestamped reports
-- [ ] Phase 1: Infrastructure modules
-- [ ] Phase 2: Application modules
-- [ ] Phase 3: Complexity reduction
-- [ ] Phase 4: Domain completion
-- [ ] Phase 5: Remove global state
-- [ ] Phase 6: Tests
-- [ ] Phase 7: Final cleanup
 
 **Last Updated:** 2024-03-01
