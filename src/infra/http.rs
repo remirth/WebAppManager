@@ -6,7 +6,6 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use std::sync::atomic::Ordering;
 
 use crate::domain::Browser;
-use crate::domain::ManifestInfo;
 use crate::TRACE_FETCH;
 
 /// Creates an HTTP client with the given user agent.
