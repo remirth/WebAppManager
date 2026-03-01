@@ -559,28 +559,44 @@ async fn install_flow(
     Ok(())
 }
 
-async fn launch_flow(name_opt: Option<String>) -> Result<()> {
+/// Loads the registry from disk.
+async fn load_registry() -> Result<Registry> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         return Err(eyre!("No registry at {}", reg_path.display()));
     }
     let data = fs::read_to_string(&reg_path).await?;
-    let reg: Registry = serde_json::from_str(&data)?;
+    Ok(serde_json::from_str(&data)?)
+}
 
-    let name = match name_opt {
-        Some(n) => n,
+/// Resolves which app to launch, prompting user if needed.
+fn resolve_app_to_launch(name_opt: Option<String>, reg: &Registry) -> Result<String> {
+    match name_opt {
+        Some(n) => Ok(n),
         None => {
             if reg.apps.is_empty() {
                 return Err(eyre!("No apps installed."));
             }
-            let options = reg
-                .apps
-                .values()
-                .map(|a| a.name.clone())
-                .collect::<Vec<_>>();
-            Select::new("Select app to launch:", options).prompt()?
+            let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+            Ok(Select::new("Select app to launch:", options).prompt()?)
         }
-    };
+    }
+}
+
+/// Builds launch command parts from exec string.
+fn build_launch_command(exec: &str) -> Result<(String, Vec<String>)> {
+    let parts = shlex_split(exec)?;
+    let exe = parts
+        .first()
+        .ok_or_else(|| eyre!("Malformed exec command"))?
+        .to_string();
+    let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
+    Ok((exe, args))
+}
+
+async fn launch_flow(name_opt: Option<String>) -> Result<()> {
+    let reg = load_registry().await?;
+    let name = resolve_app_to_launch(name_opt, &reg)?;
 
     let key = name.to_lowercase();
     let Some(app) = reg.apps.get(&key) else {
@@ -589,14 +605,10 @@ async fn launch_flow(name_opt: Option<String>) -> Result<()> {
 
     eprintln!("Launching {}", app.name);
     vprintln!("Exec command: {}", app.exec);
-    let parts = shlex_split(&app.exec)?;
-    let exe = parts
-        .first()
-        .ok_or_else(|| eyre!("Malformed exec command"))?
-        .to_string();
-    let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
 
+    let (exe, args) = build_launch_command(&app.exec)?;
     let status = Command::new(exe).args(args).spawn()?.wait().await?;
+
     if !status.success() {
         return Err(eyre!("Launch failed with status {}", status));
     }
