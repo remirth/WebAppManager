@@ -171,7 +171,15 @@ When working on changes, follow this branch-based workflow:
      - "Fix URL resolution to handle absolute paths correctly"
      - "Remove unused chromiumoxide dependency"
 
-3. **Merge back when done**:
+3. **Fix all Clippy warnings before merging**:
+   ```bash
+   cargo clippy --all-features -- -D warnings
+   ```
+   - All warnings must be resolved before the branch can be merged
+   - Run `cargo fmt` to ensure code is properly formatted
+   - Run `cargo test` to verify all tests pass
+
+4. **Merge back when done**:
    ```bash
    git checkout master  # or the original branch you started from
    git merge --no-ff temp-<timestamp>-<brief-description>
