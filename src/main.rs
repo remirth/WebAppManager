@@ -1,9 +1,7 @@
 use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use eyre::{Result, WrapErr, eyre};
-use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
-use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use std::path::{Path, PathBuf};
@@ -152,12 +150,11 @@ async fn discover_manifest(
     let mut has_manifest = manifest.is_some();
 
     // Try default /manifest.json path
-    if !has_manifest {
-        if let Ok(mi) = try_fetch_default_manifest(client, url).await {
+    if !has_manifest
+        && let Ok(mi) = try_fetch_default_manifest(client, url).await {
             manifest = Some(mi);
             has_manifest = true;
         }
-    }
 
     vprintln!("Manifest detected: {}", has_manifest);
     (manifest, has_manifest)
@@ -313,18 +310,13 @@ async fn check_existing_installation(
 
 /// Resolves the install URL from manifest start_url.
 fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
-    if let Some(m) = manifest {
-        if let Some(start_url) = &m.start_url {
-            match Url::parse(url) {
-                Ok(base) => match base.join(start_url) {
-                    Ok(resolved) => {
-                        vprintln!("Using manifest start_url: {}", resolved);
-                        return resolved.to_string();
-                    }
-                    Err(_) => vprintln!("Failed to resolve start_url, using base URL"),
-                },
-                Err(_) => {}
+    if let Some(m) = manifest && let Some(start_url) = &m.start_url {
+        if let Ok(base) = Url::parse(url) {
+            if let Ok(resolved) = base.join(start_url) {
+                vprintln!("Using manifest start_url: {}", resolved);
+                return resolved.to_string();
             }
+            vprintln!("Failed to resolve start_url, using base URL");
         }
     }
     url.to_string()
@@ -398,16 +390,16 @@ async fn perform_managed_install(
 
     let managed_name = resolve_managed_name(app_name, manifest);
 
-    let entry = finalize_after_install(
+    let entry = finalize_after_install(FinalizeContext {
         browser,
-        &managed_name,
-        install_url,
-        AppKind::ManagedPwa,
-        None,
-        Duration::from_secs(timeout_secs),
-        Some(child),
-        manifest.and_then(|m| m.app_id.as_deref()),
-    )
+        app_name: &managed_name,
+        url: install_url,
+        kind: AppKind::ManagedPwa,
+        user_desktop: None,
+        timeout: Duration::from_secs(timeout_secs),
+        browser_child: Some(child),
+        expected_app_id: manifest.and_then(|m| m.app_id.as_deref()),
+    })
     .await?;
 
     save_entry(entry.clone()).await?;
@@ -484,27 +476,30 @@ async fn perform_fallback_install(
     Ok(entry)
 }
 
-/// Executes the appropriate installation method based on manifest and permissions.
-async fn execute_installation(
-    browser: &Browser,
-    client: &Client,
-    app_name: &str,
-    url: &str,
-    html: &str,
-    manifest: Option<&ManifestInfo>,
+/// Context for installation execution.
+struct InstallContext<'a> {
+    browser: &'a Browser,
+    client: &'a Client,
+    app_name: &'a str,
+    url: &'a str,
+    html: &'a str,
+    manifest: Option<&'a ManifestInfo>,
     has_manifest: bool,
     timeout_secs: u64,
-) -> Result<()> {
-    if has_manifest && browser.policy_dir.is_some() {
-        let install_url = resolve_install_url(url, manifest);
+}
 
-        if can_write_policy(browser).await {
-            perform_managed_install(browser, app_name, &install_url, manifest, timeout_secs).await?;
+/// Executes the appropriate installation method based on manifest and permissions.
+async fn execute_installation(ctx: InstallContext<'_>) -> Result<()> {
+    if ctx.has_manifest && ctx.browser.policy_dir.is_some() {
+        let install_url = resolve_install_url(ctx.url, ctx.manifest);
+
+        if can_write_policy(ctx.browser).await {
+            perform_managed_install(ctx.browser, ctx.app_name, &install_url, ctx.manifest, ctx.timeout_secs).await?;
         } else {
-            handle_managed_elevation(browser, url, app_name, timeout_secs, html, client).await?;
+            handle_managed_elevation(ctx.browser, ctx.url, ctx.app_name, ctx.timeout_secs, ctx.html, ctx.client).await?;
         }
     } else {
-        perform_fallback_install(browser, client, app_name, url, html, has_manifest).await?;
+        perform_fallback_install(ctx.browser, ctx.client, ctx.app_name, ctx.url, ctx.html, ctx.has_manifest).await?;
     }
     Ok(())
 }
@@ -575,7 +570,16 @@ async fn install_flow(
     }
 
     // Phase 9: Installation
-    execute_installation(&browser, &client, &app_name, &url, &html, manifest.as_ref(), has_manifest, timeout_secs).await?;
+    execute_installation(InstallContext {
+        browser: &browser,
+        client: &client,
+        app_name: &app_name,
+        url: &url,
+        html: &html,
+        manifest: manifest.as_ref(),
+        has_manifest,
+        timeout_secs,
+    }).await?;
 
     eprintln!("Done.");
     Ok(())
@@ -1050,11 +1054,10 @@ fn detect_browser() -> Result<Option<Browser>> {
     }
 
     // Try to match xdg default browser
-    if let Some(def) = default {
-        if let Some(browser) = select_by_xdg_default(&candidates, &def) {
+    if let Some(def) = default
+        && let Some(browser) = select_by_xdg_default(&candidates, &def) {
             return Ok(Some(browser));
         }
-    }
 
     // Fall back to preference order
     Ok(select_by_preference(&candidates))
@@ -1198,7 +1201,7 @@ fn select_from_group(candidates: &[&DesktopCandidate], pb: &indicatif::ProgressB
         return None;
     }
 
-    let mut sorted: Vec<_> = candidates.iter().copied().collect();
+    let mut sorted: Vec<_> = candidates.to_vec();
     sorted.sort_by_key(|c| c.modified);
     let latest = sorted.last()?.modified;
 
@@ -1212,17 +1215,16 @@ fn select_from_group(candidates: &[&DesktopCandidate], pb: &indicatif::ProgressB
 
     // Multiple candidates - prompt user
     pb.finish_and_clear();
-    prompt_choose_desktop(&latest_group).map(|choice| {
+    prompt_choose_desktop(&latest_group).inspect(|choice| {
         vprintln!("User selected desktop: {}", choice.display());
-        choice
     })
 }
 
 /// Shuts down browser process gracefully.
 async fn shutdown_browser_process(mut child: Option<Child>) {
     if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+        let _ = c.kill().await;
+        let _ = c.wait().await;
     }
 }
 
@@ -1253,9 +1255,8 @@ async fn fallback_desktop_search(
         }
     }
 
-    pick_best_candidate(&paths, start_time).await.map(|best| {
+    pick_best_candidate(&paths, start_time).await.inspect(|best| {
         vprintln!("Fallback picked candidate: {}", best.display());
-        best
     })
 }
 
@@ -1279,16 +1280,19 @@ async fn resolve_desktop_file(
     }
 }
 
-async fn finalize_after_install(
-    browser: &Browser,
-    app_name: &str,
-    url: &str,
+/// Context for finalizing installation.
+struct FinalizeContext<'a> {
+    browser: &'a Browser,
+    app_name: &'a str,
+    url: &'a str,
     kind: AppKind,
     user_desktop: Option<PathBuf>,
     timeout: Duration,
     browser_child: Option<Child>,
-    expected_app_id: Option<&str>,
-) -> Result<AppEntry> {
+    expected_app_id: Option<&'a str>,
+}
+
+async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
     let app_dirs = application_dirs();
     let start_time = SystemTime::now();
 
@@ -1298,38 +1302,38 @@ async fn finalize_after_install(
     );
 
     // Phase 1: Poll for desktop file
-    let found = poll_for_desktop_file(&app_dirs, app_name, url, expected_app_id, timeout, start_time).await;
+    let found = poll_for_desktop_file(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, ctx.timeout, start_time).await;
 
     // Phase 2: Shutdown browser
-    shutdown_browser_process(browser_child).await;
+    shutdown_browser_process(ctx.browser_child).await;
 
     // Phase 3: Fallback search if needed
     let found = if found.is_none() {
-        fallback_desktop_search(&app_dirs, app_name, url, expected_app_id, start_time).await
+        fallback_desktop_search(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, start_time).await
     } else {
         found
     };
 
     // Phase 4: Resolve desktop file and build entry
-    let (exec_cmd, desktop_file) = match resolve_desktop_file(found, user_desktop).await {
+    let (exec_cmd, desktop_file) = match resolve_desktop_file(found, ctx.user_desktop).await {
         Ok(result) => result,
-        Err(_) => return Err(eyre!("Failed to find installed desktop entry for '{}'", app_name)),
+        Err(_) => return Err(eyre!("Failed to find installed desktop entry for '{}'", ctx.app_name)),
     };
 
     // Phase 5: Patch desktop file
     if let Some(ref path) = desktop_file {
-        if let Err(e) = patch_desktop_file(path, app_name).await {
+        if let Err(e) = patch_desktop_file(path, ctx.app_name).await {
             vprintln!("Warning: failed to patch desktop file: {}", e);
         }
     }
 
     Ok(AppEntry {
-        name: app_name.to_string(),
-        url: url.to_string(),
+        name: ctx.app_name.to_string(),
+        url: ctx.url.to_string(),
         exec: exec_cmd,
         desktop_file,
-        browser: browser.name.clone(),
-        kind,
+        browser: ctx.browser.name.clone(),
+        kind: ctx.kind,
     })
 }
 

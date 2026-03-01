@@ -586,13 +586,10 @@ fn cleanup_old_reports(output_dir: &Path, keep_last: usize) {
             // Match both report-YYYYMMDD-HHMMSS.md and report-YYYYMMDD-HHMMSS.json
             if file_name.starts_with("report-") && !file_name.starts_with("report.md")
                 && (file_name.ends_with(".md") || file_name.ends_with(".json"))
-            {
-                if let Ok(metadata) = entry.metadata() {
-                    if let Ok(modified) = metadata.modified() {
+                && let Ok(metadata) = entry.metadata()
+                    && let Ok(modified) = metadata.modified() {
                         report_files.push((path, modified));
                     }
-                }
-            }
         }
     }
 

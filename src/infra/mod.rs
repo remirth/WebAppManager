@@ -16,7 +16,7 @@ pub mod policy;
 pub mod registry;
 
 // Re-export commonly used functions
-pub use desktop::{collect_desktop_candidates, filter_matching_desktops, find_matching_desktop};
+pub use desktop::collect_desktop_candidates;
 pub use filesystem::application_dirs;
 pub use http::{download_icon_png, fetch_dashboard_icon, fetch_page_html, http_client, make_user_agent};
-pub use registry::{load_registry, registry_path, save_entry};
+pub use registry::{registry_path, save_entry};

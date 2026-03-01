@@ -191,7 +191,7 @@ pub async fn download_icon_png(client: &Client, icon_url: &str) -> Result<std::p
     // Generate filename from URL
     let filename = icon_url
         .split('/')
-        .last()
+        .next_back()
         .unwrap_or("icon.png")
         .to_string();
     let icon_path = icons_dir.join(filename);

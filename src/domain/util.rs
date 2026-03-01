@@ -129,7 +129,7 @@ fn check_app_id_match(
         return true;
     }
     // Check in StartupWMClass for crx_expected_id
-    if let Some(wm_class) = startup_wm_class && wm_class == &format!("crx_{}", expected_id) {
+    if let Some(wm_class) = startup_wm_class && wm_class == format!("crx_{}", expected_id) {
         return true;
     }
     false
