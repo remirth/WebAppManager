@@ -75,6 +75,76 @@ pub fn upsert_force_list_policy(
     Ok(serde_json::to_string_pretty(&root)?)
 }
 
+/// Extracts desktop entry fields from text.
+fn parse_desktop_fields(txt: &str) -> (Option<String>, Option<String>) {
+    let mut exec_line: Option<String> = None;
+    let mut startup_wm_class: Option<String> = None;
+
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("Exec=") {
+            exec_line = Some(rest.trim().to_string());
+        }
+        if let Some(rest) = line.strip_prefix("StartupWMClass=") {
+            startup_wm_class = Some(rest.trim().to_string());
+        }
+    }
+
+    (exec_line, startup_wm_class)
+}
+
+/// Extracts and checks the Name field from desktop entry.
+fn check_name_field(txt: &str, app_name: &str, url: &str) -> (bool, bool) {
+    let mut name_ok = false;
+    let mut name_contains_url = false;
+
+    for line in txt.lines() {
+        let name = if let Some(rest) = line.strip_prefix("Name=") {
+            rest.trim()
+        } else if line.starts_with("Name[") && let Some(eq_idx) = line.find('=') {
+            line[eq_idx + 1..].trim()
+        } else {
+            continue;
+        };
+
+        if name == app_name {
+            name_ok = true;
+        }
+        // Chrome puts the URL in Name field for managed PWAs
+        if name.to_lowercase().contains(&url.to_lowercase()) {
+            name_contains_url = true;
+        }
+    }
+
+    (name_ok, name_contains_url)
+}
+
+/// Checks for app_id match in Exec or StartupWMClass.
+fn check_app_id_match(
+    exec_line: Option<&str>,
+    startup_wm_class: Option<&str>,
+    expected_id: &str,
+) -> bool {
+    // Check in Exec line for --app-id=expected_id
+    if let Some(exec) = exec_line && exec.contains(&format!("--app-id={}", expected_id)) {
+        return true;
+    }
+    // Check in StartupWMClass for crx_expected_id
+    if let Some(wm_class) = startup_wm_class && wm_class == &format!("crx_{}", expected_id) {
+        return true;
+    }
+    false
+}
+
+/// Checks if the exec line indicates a managed PWA.
+fn has_managed_pwa_marker(exec_line: Option<&str>) -> bool {
+    exec_line.map(|e| e.contains("--app-id=")).unwrap_or(false)
+}
+
+/// Checks if the exec line uses the default profile.
+fn has_bad_profile(exec_line: Option<&str>) -> bool {
+    exec_line.map(|e| e.contains("--profile-directory=Default")).unwrap_or(false)
+}
+
 /// Checks if a desktop file matches expected app name, URL, and optional app_id.
 ///
 /// Returns a tuple: (name_ok, matched_url, matched_appid, matched_expected_app_id, overall_ok)
@@ -90,80 +160,23 @@ pub fn desktop_file_matches(
     );
     assert!(!url.trim().is_empty(), "expected_url must be non-empty");
 
-    // Name can be localized: Name[xx]=, so allow both
-    let mut name_ok = false;
-    let mut name_contains_url = false;
-    let mut exec_line: Option<String> = None;
-    let mut startup_wm_class: Option<String> = None;
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("Name=") {
-            let trimmed = rest.trim();
-            if trimmed == app_name {
-                name_ok = true;
-            }
-            // Chrome puts the URL in Name field for managed PWAs
-            if trimmed.to_lowercase().contains(&url.to_lowercase()) {
-                name_contains_url = true;
-            }
-        } else if line.starts_with("Name[")
-            && let Some(eq_idx) = line.find('=')
-        {
-            let val = &line[eq_idx + 1..];
-            let trimmed = val.trim();
-            if trimmed == app_name {
-                name_ok = true;
-            }
-            if trimmed.to_lowercase().contains(&url.to_lowercase()) {
-                name_contains_url = true;
-            }
-        }
-        if let Some(rest) = line.strip_prefix("Exec=") {
-            exec_line = Some(rest.trim().to_string());
-        }
-        if let Some(rest) = line.strip_prefix("StartupWMClass=") {
-            startup_wm_class = Some(rest.trim().to_string());
-        }
-    }
-
-    // URL may not be present for managed PWAs; still check for textual presence
+    let (name_ok, name_contains_url) = check_name_field(txt, app_name, url);
+    let (exec_line, startup_wm_class) = parse_desktop_fields(txt);
     let matched_url = txt.contains(url);
+    let matched_appid = has_managed_pwa_marker(exec_line.as_deref());
+    let bad_default_profile = has_bad_profile(exec_line.as_deref());
 
-    // Check for app_id match if we have an expected app_id
-    let mut matched_expected_app_id = false;
-    if let Some(expected_id) = expected_app_id {
-        // Check in Exec line for --app-id=expected_id
-        if let Some(ref exec) = exec_line
-            && exec.contains(&format!("--app-id={}", expected_id))
-        {
-            matched_expected_app_id = true;
-        }
-        // Check in StartupWMClass for crx_expected_id
-        if let Some(ref wm_class) = startup_wm_class
-            && wm_class == &format!("crx_{}", expected_id)
-        {
-            matched_expected_app_id = true;
-        }
-    }
+    // Check for expected app_id if provided
+    let matched_expected_app_id = expected_app_id
+        .map(|id| check_app_id_match(exec_line.as_deref(), startup_wm_class.as_deref(), id))
+        .unwrap_or(false);
 
-    let matched_appid = exec_line
-        .as_ref()
-        .map(|e| e.contains("--app-id="))
-        .unwrap_or(false);
-    let bad_default_profile = exec_line
-        .as_ref()
-        .map(|e| e.contains("--profile-directory=Default"))
-        .unwrap_or(false);
-    // Accept if: name matches OR name contains URL (Chrome managed PWA pattern) OR app_id matches
+    // Overall acceptance criteria
     let overall_ok = (name_ok || name_contains_url || matched_expected_app_id)
         && (matched_url || matched_appid || matched_expected_app_id)
         && !bad_default_profile;
-    (
-        name_ok,
-        matched_url,
-        matched_appid,
-        matched_expected_app_id,
-        overall_ok,
-    )
+
+    (name_ok, matched_url, matched_appid, matched_expected_app_id, overall_ok)
 }
 
 /// Extracts a title from HTML content.
