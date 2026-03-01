@@ -153,6 +153,37 @@ enum Commands {
 }
 ```
 
+## Git Workflow
+
+When working on changes, follow this branch-based workflow:
+
+1. **Create a temporary branch** at the start of each job:
+   ```bash
+   git checkout -b temp-<timestamp>-<brief-description>
+   # Example: git checkout -b temp-20240301-fix-manifest-auth
+   ```
+
+2. **Make atomic commits** as you work:
+   - Each commit should represent a single logical change
+   - Write clear commit messages explaining the "why" not just the "what"
+   - Example commits:
+     - "Add error context to oxide browser launch"
+     - "Fix URL resolution to handle absolute paths correctly"
+     - "Remove unused chromiumoxide dependency"
+
+3. **Merge back when done**:
+   ```bash
+   git checkout master  # or the original branch you started from
+   git merge --no-ff temp-<timestamp>-<brief-description>
+   # The --no-ff flag preserves the branch history
+   ```
+
+This approach:
+- Keeps the main branch history clean
+- Allows easy review of related changes as a group
+- Makes it simple to revert an entire feature if needed
+- Prevents partially-complete work from affecting the main branch
+
 ## Environment Variables
 
 - `WAO_VERBOSE`: Enable verbose output (1/true/yes)
