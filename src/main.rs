@@ -25,8 +25,8 @@ use domain::{
     DesktopCandidate, ManifestInfo, Registry,
 };
 use infra::{
-    application_dirs, download_icon_png, fetch_dashboard_icon, fetch_page_html, http_client,
-    make_user_agent, registry_path, save_entry,
+    application_dirs, collect_desktop_candidates, download_icon_png, fetch_dashboard_icon,
+    fetch_page_html, http_client, make_user_agent, registry_path, save_entry,
 };
 
 #[derive(Parser, Debug)]
