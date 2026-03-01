@@ -121,137 +121,113 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn install_flow(
-    url_opt: Option<String>,
-    timeout_secs: u64,
-    name_opt: Option<String>,
-) -> Result<()> {
-    let url = match url_opt {
+/// Collects initial inputs for installation.
+async fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
+    let url_input = match url_opt {
         Some(u) => u,
         None => Text::new("Enter URL to install:").prompt()?,
     };
-    let url = normalize_url(&url)?;
+    let url = normalize_url(&url_input)?;
     vprintln!("Install requested for URL: {}", url);
+    Ok((url_input, url))
+}
 
-    // Detect browser first to build UA
-    let browser =
-        detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
-    eprintln!(
-        "Using browser: {} ({})",
-        browser.name,
-        browser.exe.display()
-    );
-    vprintln!("Policy dir: {:?}", browser.policy_dir);
+/// Discovers manifest through multiple methods.
+async fn discover_manifest(
+    client: &Client,
+    url: &str,
+    html: &str,
+) -> (Option<ManifestInfo>, bool) {
+    // Try HTML discovery first
+    let mut manifest = discover_manifest_from_html(client, url, html).await.ok();
+    let mut has_manifest = manifest.is_some();
 
-    let ua = make_user_agent(&browser);
-    vprintln!("UA: {}", ua);
-    let client = http_client(&ua);
-    let html = match fetch_page_html(&client, &url).await {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("\n⚠️  Warning: Could not automatically fetch page content.");
-            eprintln!("   This may be due to authentication requirements or bot protection.");
-            vprintln!("   Error details: {}", e);
-            String::new() // Empty HTML - will prompt user for manual input
+    // Try default /manifest.json path
+    if !has_manifest {
+        if let Ok(mi) = try_fetch_default_manifest(client, url).await {
+            manifest = Some(mi);
+            has_manifest = true;
         }
-    };
-
-    // Check manifest using cached HTML
-    let mut manifest = discover_manifest_from_html(&client, &url, &html).await.ok();
-    // Check default /manifest.json first (fast-path)
-    if manifest.is_none()
-        && let Ok(mi) = try_fetch_default_manifest(&client, &url).await
-    {
-        manifest = Some(mi);
     }
 
-    let mut has_manifest = manifest.is_some();
     vprintln!("Manifest detected: {}", has_manifest);
+    (manifest, has_manifest)
+}
 
-    // If no manifest found and HTML is empty, prompt user for manual input FIRST
-    let mut app_name_override = None;
-    if manifest.is_none() && html.is_empty() {
-        eprintln!("\nNo manifest found automatically.");
+/// Handles manual manifest URL input when auto-discovery fails.
+async fn handle_manual_manifest_input(
+    client: &Client,
+    browser: &Browser,
+    url: &str,
+    name_opt: Option<String>,
+) -> Result<Option<(ManifestInfo, Option<String>)>> {
+    eprintln!("\nNo manifest found automatically.");
 
-        // Ask for manifest URL directly
-        let manifest_url = Text::new("Manifest URL (press Enter to skip):")
-            .with_initial_value(&format!("{}/manifest.json", url.trim_end_matches('/')))
-            .prompt()?;
+    let manifest_url = Text::new("Manifest URL (press Enter to skip):")
+        .with_initial_value(&format!("{}/manifest.json", url.trim_end_matches('/')))
+        .prompt()?;
 
-        if !manifest_url.is_empty() {
-            // Try to fetch manifest with reqwest
-            match try_fetch_manifest_directly(&client, &manifest_url).await {
-                Ok(m) => {
-                    manifest = Some(m);
-                    has_manifest = true;
-                    eprintln!("Manifest fetched successfully!");
-                    // Use manifest name as default but still ask user
-                    if let Some(ref m) = manifest
-                        && let Some(ref name) = m.name
-                    {
-                        app_name_override = Some(name.clone());
-                    }
+    if manifest_url.is_empty() {
+        return Ok(None);
+    }
+
+    match try_fetch_manifest_directly(client, &manifest_url).await {
+        Ok(m) => {
+            eprintln!("Manifest fetched successfully!");
+            let name_override = m.name.clone();
+            Ok(Some((m, name_override)))
+        }
+        Err(e) => {
+            eprintln!("Could not fetch manifest: {}", e);
+            eprintln!("Manifest may require authentication. Proceeding with manual installation...\n");
+
+            let manual_name = name_opt.unwrap_or_else(|| {
+                Text::new("App name:")
+                    .with_initial_value(url)
+                    .prompt()
+                    .unwrap_or_else(|_| url.to_string())
+            });
+
+            match manual_install_flow(browser, url, &manual_name).await? {
+                Some(entry) => {
+                    save_entry(entry).await?;
+                    eprintln!("Done.");
+                    Ok(None) // Signal completion
                 }
-                Err(e) => {
-                    eprintln!("Could not fetch manifest: {}", e);
-                    eprintln!(
-                        "Manifest may require authentication. Proceeding with manual installation...\n"
-                    );
-
-                    // Need to get app name first for manual install
-                    let manual_name = if let Some(n) = name_opt.clone() {
-                        n
-                    } else {
-                        Text::new("App name:").with_initial_value(&url).prompt()?
-                    };
-
-                    // Launch manual install flow
-                    match manual_install_flow(&browser, &url, &manual_name).await? {
+                None => {
+                    match prompt_manual_install_options(browser, url, &manual_name, client).await? {
                         Some(entry) => {
                             save_entry(entry).await?;
                             eprintln!("Done.");
-                            return Ok(());
+                            Ok(None) // Signal completion
                         }
-                        None => {
-                            // No desktop file found, show options
-                            match prompt_manual_install_options(
-                                &browser,
-                                &url,
-                                &manual_name,
-                                &client,
-                            )
-                            .await?
-                            {
-                                Some(entry) => {
-                                    save_entry(entry).await?;
-                                    eprintln!("Done.");
-                                    return Ok(());
-                                }
-                                None => return Ok(()),
-                            }
-                        }
+                        None => Ok(None), // Signal completion
                     }
                 }
             }
-        } else {
-            // User skipped manifest URL - will create --app link below
-            eprintln!(
-                "Skipping manifest. Will create desktop shortcut with provided information..."
-            );
         }
     }
+}
 
-    // Derive app name
-    let suggested = if let Some(ref name) = app_name_override {
-        name.clone()
-    } else if let Some(ref m) = manifest {
+/// Resolves the app name from manifest, override, or HTML.
+fn resolve_app_name(
+    manifest: Option<&ManifestInfo>,
+    app_name_override: Option<&str>,
+    html: &str,
+    url: &str,
+    name_opt: Option<String>,
+) -> Result<String> {
+    let suggested = if let Some(name) = app_name_override {
+        name.to_string()
+    } else if let Some(m) = manifest {
         m.name
             .clone()
             .or_else(|| m.short_name.clone())
-            .unwrap_or_else(|| guess_title_from_html(&html).unwrap_or_else(|| url.clone()))
+            .unwrap_or_else(|| guess_title_from_html(html).unwrap_or_else(|| url.to_string()))
     } else {
-        guess_title_from_html(&html).unwrap_or_else(|| url.clone())
+        guess_title_from_html(html).unwrap_or_else(|| url.to_string())
     };
+
     let app_name = if let Some(n) = name_opt {
         n
     } else {
@@ -259,41 +235,50 @@ async fn install_flow(
             .with_initial_value(&suggested)
             .prompt()?
     };
+
     vprintln!("Resolved app name: {}", app_name);
+    Ok(app_name)
+}
 
-    // If user skipped manifest URL earlier, create --app link now
-    if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
-        eprintln!("\nCreating desktop shortcut with provided information...\n");
+/// Creates a simple --app desktop entry without manifest.
+async fn create_simple_app_entry(
+    browser: &Browser,
+    client: &Client,
+    app_name: &str,
+    url: &str,
+) -> Result<AppEntry> {
+    eprintln!("\nCreating desktop shortcut with provided information...\n");
 
-        // Try to fetch icon from dashboardicons.com in the background
-        let suggested_icon = fetch_dashboard_icon(&client, &app_name).await.ok();
+    let suggested_icon = fetch_dashboard_icon(client, app_name).await.ok();
+    let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
+        .with_initial_value(&suggested_icon.unwrap_or_default())
+        .prompt()?;
 
-        let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
-            .with_initial_value(&suggested_icon.unwrap_or_default())
-            .prompt()?;
+    let icon_path = if !icon_url.is_empty() {
+        download_icon_png(client, &icon_url).await.ok()
+    } else {
+        None
+    };
 
-        // Download icon if provided (PNG only)
-        let icon_path = if !icon_url.is_empty() {
-            download_icon_png(&client, &icon_url).await.ok()
-        } else {
-            None
-        };
+    let entry = create_user_desktop_app_with_icon(browser, app_name, url, icon_path).await?;
+    save_entry(entry.clone()).await?;
+    eprintln!("Created desktop shortcut for '{}'.", app_name);
+    Ok(entry)
+}
 
-        // Create --app desktop entry
-        let entry = create_user_desktop_app_with_icon(&browser, &app_name, &url, icon_path).await?;
-
-        save_entry(entry).await?;
-        eprintln!("Created desktop shortcut for '{}'.", app_name);
-        return Ok(());
-    }
-
-    // Pre-flight: if a matching desktop entry already exists, offer to reuse instead of reinstalling
-    if let Some(existing) = scan_existing_desktop(&app_name, &url).await {
+/// Checks for existing installation and offers to reuse.
+async fn check_existing_installation(
+    app_name: &str,
+    url: &str,
+    browser: &Browser,
+) -> Result<Option<AppEntry>> {
+    if let Some(existing) = scan_existing_desktop(app_name, url).await {
         eprintln!(
             "An existing desktop entry for '{}' was found: {}",
             app_name,
             existing.display()
         );
+
         if !Confirm::new("Reinstall it anyway?")
             .with_default(false)
             .prompt()?
@@ -308,156 +293,251 @@ async fn install_flow(
                 browser: browser.name.clone(),
                 kind,
             };
-            save_entry(entry).await?;
+            save_entry(entry.clone()).await?;
             eprintln!("Reused existing installation.");
             eprintln!("Done.");
-            return Ok(());
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves the install URL from manifest start_url.
+fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
+    if let Some(m) = manifest {
+        if let Some(start_url) = &m.start_url {
+            match Url::parse(url) {
+                Ok(base) => match base.join(start_url) {
+                    Ok(resolved) => {
+                        vprintln!("Using manifest start_url: {}", resolved);
+                        return resolved.to_string();
+                    }
+                    Err(_) => vprintln!("Failed to resolve start_url, using base URL"),
+                },
+                Err(_) => {}
+            }
+        }
+    }
+    url.to_string()
+}
+
+/// Performs managed policy installation.
+async fn perform_managed_install(
+    browser: &Browser,
+    app_name: &str,
+    install_url: &str,
+    manifest: Option<&ManifestInfo>,
+    timeout_secs: u64,
+) -> Result<AppEntry> {
+    eprintln!("Valid manifest found. Installing via managed policy (WebAppInstallForceList).");
+    vprintln!("Proceeding with managed install and waiting up to {}s", timeout_secs);
+
+    // Check for duplicates
+    if let Some(dir) = &browser.policy_dir {
+        let dups = find_policy_duplicates(dir, install_url).await?;
+        if !dups.is_empty() {
+            eprintln!("Found existing policy entries for this URL in:");
+            for (p, count) in &dups {
+                eprintln!(
+                    " - {} ({} match{})",
+                    p.display(),
+                    count,
+                    if *count == 1 { "" } else { "es" }
+                );
+            }
+            if !Confirm::new("Proceed with reinstall via managed policy?")
+                .with_default(true)
+                .prompt()?
+            {
+                return Err(eyre!("User cancelled managed install"));
+            }
         }
     }
 
-    if has_manifest && browser.policy_dir.is_some() {
-        // We prefer managed policy path when manifest and policy dir present
-        // Use start_url from manifest if available, otherwise fall back to base URL
-        let install_url = if let Some(ref m) = manifest {
-            if let Some(ref start_url) = m.start_url {
-                // Resolve start_url against the base URL
-                match Url::parse(&url) {
-                    Ok(base) => match base.join(start_url) {
-                        Ok(resolved) => {
-                            vprintln!("Using manifest start_url: {}", resolved);
-                            resolved.to_string()
-                        }
-                        Err(_) => {
-                            vprintln!("Failed to resolve start_url, using base URL");
-                            url.clone()
-                        }
-                    },
-                    Err(_) => url.clone(),
-                }
-            } else {
-                url.clone()
+    let child = managed_install(
+        browser,
+        app_name,
+        install_url,
+        manifest.and_then(|m| m.app_id.as_deref()),
+    )
+    .await?;
+
+    // Use manifest-provided name if available
+    let managed_name = manifest
+        .and_then(|m| m.name.clone().or(m.short_name.clone()))
+        .unwrap_or_else(|| app_name.to_string());
+
+    if managed_name != app_name {
+        eprintln!(
+            "Managed install uses manifest name '{}'; overriding provided name '{}'.",
+            managed_name, app_name
+        );
+    }
+
+    let entry = finalize_after_install(
+        browser,
+        &managed_name,
+        install_url,
+        AppKind::ManagedPwa,
+        None,
+        Duration::from_secs(timeout_secs),
+        Some(child),
+        manifest.and_then(|m| m.app_id.as_deref()),
+    )
+    .await?;
+
+    save_entry(entry.clone()).await?;
+    Ok(entry)
+}
+
+/// Handles elevation request for managed install.
+async fn handle_managed_elevation(
+    browser: &Browser,
+    url: &str,
+    app_name: &str,
+    timeout_secs: u64,
+    html: &str,
+    client: &Client,
+) -> Result<()> {
+    let Some(dir) = browser.policy_dir.as_ref() else {
+        return Err(eyre!("No policy directory configured"));
+    };
+
+    eprintln!("Managed install requires root write access to {}", dir.display());
+    vprintln!("Policy dir not writable: {}", dir.display());
+
+    let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
+        .with_default(true)
+        .prompt()?;
+
+    if consent {
+        reexec_as_root(url, app_name, timeout_secs).await?;
+        return Ok(());
+    }
+
+    // Offer fallback
+    let choice = Select::new(
+        "Managed install not possible without root. What would you like to do?",
+        vec![
+            "Install per-user app window instead (recommended)",
+            "Exit without installing",
+        ],
+    )
+    .prompt()?;
+
+    if choice.starts_with("Install per-user") {
+        eprintln!("Falling back to per-user --app desktop entry (no root required).");
+        vprintln!("Creating per-user desktop entry");
+        let entry = create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
+        save_entry(entry).await?;
+    } else {
+        return Err(eyre!(
+            "Managed install requested but root access not granted; user chose to exit."
+        ));
+    }
+
+    Ok(())
+}
+
+/// Performs fallback --app installation.
+async fn perform_fallback_install(
+    browser: &Browser,
+    client: &Client,
+    app_name: &str,
+    url: &str,
+    html: &str,
+    has_manifest: bool,
+) -> Result<AppEntry> {
+    if has_manifest {
+        eprintln!("Manifest found, but cannot write managed policy (no root or no policy dir). Falling back to per-user --app desktop entry.");
+    } else {
+        eprintln!("No manifest found. Creating per-user --app desktop entry.");
+    }
+    vprintln!("Creating per-user desktop entry");
+
+    let entry = create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
+    save_entry(entry.clone()).await?;
+    Ok(entry)
+}
+
+async fn install_flow(
+    url_opt: Option<String>,
+    timeout_secs: u64,
+    name_opt: Option<String>,
+) -> Result<()> {
+    // Phase 1: Input collection
+    let (url_input, url) = collect_install_inputs(url_opt).await?;
+
+    // Phase 2: Browser detection
+    let browser = detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
+    eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
+    vprintln!("Policy dir: {:?}", browser.policy_dir);
+
+    // Phase 3: Fetch page content
+    let ua = make_user_agent(&browser);
+    let client = http_client(&ua);
+    let html = match fetch_page_html(&client, &url).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("\n⚠️  Warning: Could not automatically fetch page content.");
+            eprintln!("   This may be due to authentication requirements or bot protection.");
+            vprintln!("   Error details: {}", e);
+            String::new()
+        }
+    };
+
+    // Phase 4: Manifest discovery
+    let (mut manifest, mut has_manifest) = discover_manifest(&client, &url, &html).await;
+    let mut app_name_override: Option<String> = None;
+
+    // Phase 5: Handle auth-required/manual install path
+    if !has_manifest && html.is_empty() {
+        match handle_manual_manifest_input(&client, &browser, &url, name_opt.clone()).await? {
+            Some((m, name_override)) => {
+                manifest = Some(m);
+                has_manifest = true;
+                app_name_override = name_override;
             }
-        } else {
-            url.clone()
-        };
+            None => {
+                // User skipped or flow completed
+                if manifest.is_none() && html.is_empty() {
+                    eprintln!("Skipping manifest. Will create desktop shortcut with provided information...");
+                }
+            }
+        }
+    }
+
+    // Phase 6: Resolve app name
+    let app_name = resolve_app_name(
+        manifest.as_ref(),
+        app_name_override.as_deref(),
+        &html,
+        &url,
+        name_opt,
+    )?;
+
+    // Phase 7: Handle simple --app creation (no manifest, no HTML)
+    if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
+        create_simple_app_entry(&browser, &client, &app_name, &url).await?;
+        return Ok(());
+    }
+
+    // Phase 8: Check for existing installation
+    if let Some(_entry) = check_existing_installation(&app_name, &url, &browser).await? {
+        return Ok(());
+    }
+
+    // Phase 9: Determine and execute install method
+    if has_manifest && browser.policy_dir.is_some() {
+        let install_url = resolve_install_url(&url, manifest.as_ref());
 
         if can_write_policy(&browser).await {
-            eprintln!(
-                "Valid manifest found. Installing via managed policy (WebAppInstallForceList)."
-            );
-            vprintln!(
-                "Proceeding with managed install and waiting up to {}s",
-                timeout_secs
-            );
-            // Check duplicates in the managed policies directory before writing
-            if let Some(dir) = &browser.policy_dir {
-                let dups = find_policy_duplicates(dir, &install_url).await?;
-                if !dups.is_empty() {
-                    eprintln!("Found existing policy entries for this URL in:");
-                    for (p, count) in &dups {
-                        eprintln!(
-                            " - {} ({} match{})",
-                            p.display(),
-                            count,
-                            if *count == 1 { "" } else { "es" }
-                        );
-                    }
-                    if !Confirm::new("Proceed with reinstall via managed policy?")
-                        .with_default(true)
-                        .prompt()?
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-            let child = managed_install(
-                &browser,
-                &app_name,
-                &install_url,
-                manifest.as_ref().and_then(|m| m.app_id.as_deref()),
-            )
-            .await?;
-            // Use manifest-provided name to match created desktop file, if available
-            let managed_name = manifest
-                .as_ref()
-                .and_then(|m| m.name.clone().or(m.short_name.clone()))
-                .unwrap_or_else(|| app_name.clone());
-            if managed_name != app_name {
-                eprintln!(
-                    "Managed install uses manifest name '{}'; overriding provided name '{}'.",
-                    managed_name, app_name
-                );
-            }
-            let entry = finalize_after_install(
-                &browser,
-                &managed_name,
-                &install_url,
-                AppKind::ManagedPwa,
-                None,
-                Duration::from_secs(timeout_secs),
-                Some(child),
-                manifest.as_ref().and_then(|m| m.app_id.as_deref()),
-            )
-            .await?;
-            save_entry(entry).await?;
+            perform_managed_install(&browser, &app_name, &install_url, manifest.as_ref(), timeout_secs).await?;
         } else {
-            // Verify that we truly cannot write the policy dir and ask for elevation
-            let Some(dir) = browser.policy_dir.as_ref() else {
-                unreachable!(
-                    "policy_dir should be Some when has_manifest && policy_dir.is_some() was true"
-                );
-            };
-            eprintln!(
-                "Managed install requires root write access to {}",
-                dir.display()
-            );
-            vprintln!("Policy dir not writable: {}", dir.display());
-            let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
-                .with_default(true)
-                .prompt()?;
-            if consent {
-                // Re-exec self with sudo/pkexec, passing computed name and timeout
-                reexec_as_root(&url, &app_name, timeout_secs).await?;
-                return Ok(());
-            } else {
-                // Offer a fallback to per-user --app installation or exit
-                let choice = Select::new(
-                    "Managed install not possible without root. What would you like to do?",
-                    vec![
-                        "Install per-user app window instead (recommended)",
-                        "Exit without installing",
-                    ],
-                )
-                .prompt()?;
-
-                if choice.starts_with("Install per-user") {
-                    eprintln!("Falling back to per-user --app desktop entry (no root required).");
-                    vprintln!("Creating per-user desktop entry");
-                    let entry = create_user_desktop_app_with_cached_html(
-                        &browser, &client, &app_name, &url, &html,
-                    )
-                    .await?;
-                    save_entry(entry).await?;
-                } else {
-                    return Err(eyre!(
-                        "Managed install requested but root access not granted; user chose to exit."
-                    ));
-                }
-            }
+            handle_managed_elevation(&browser, &url, &app_name, timeout_secs, &html, &client).await?;
         }
     } else {
-        if has_manifest {
-            eprintln!(
-                "Manifest found, but cannot write managed policy (no root or no policy dir). Falling back to per-user --app desktop entry."
-            );
-        } else {
-            eprintln!("No manifest found. Creating per-user --app desktop entry.");
-        }
-        vprintln!("Creating per-user desktop entry");
-        let entry =
-            create_user_desktop_app_with_cached_html(&browser, &client, &app_name, &url, &html)
-                .await?;
-        save_entry(entry).await?;
+        perform_fallback_install(&browser, &client, &app_name, &url, &html, has_manifest).await?;
     }
 
     eprintln!("Done.");
