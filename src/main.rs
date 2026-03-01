@@ -9,12 +9,13 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
+use tokio::fs;
+use tokio::process::{Child, Command};
 use url::Url;
 
 // Return all application directories to search for .desktop files
@@ -258,7 +259,7 @@ async fn install_flow(
                     // Launch manual install flow
                     match manual_install_flow(&browser, &url, &manual_name).await? {
                         Some(entry) => {
-                            save_entry(entry)?;
+                            save_entry(entry).await?;
                             eprintln!("Done.");
                             return Ok(());
                         }
@@ -273,7 +274,7 @@ async fn install_flow(
                             .await?
                             {
                                 Some(entry) => {
-                                    save_entry(entry)?;
+                                    save_entry(entry).await?;
                                     eprintln!("Done.");
                                     return Ok(());
                                 }
@@ -332,13 +333,13 @@ async fn install_flow(
         // Create --app desktop entry
         let entry = create_user_desktop_app_with_icon(&browser, &app_name, &url, icon_path).await?;
 
-        save_entry(entry)?;
+        save_entry(entry).await?;
         eprintln!("Created desktop shortcut for '{}'.", app_name);
         return Ok(());
     }
 
     // Pre-flight: if a matching desktop entry already exists, offer to reuse instead of reinstalling
-    if let Some(existing) = scan_existing_desktop(&app_name, &url) {
+    if let Some(existing) = scan_existing_desktop(&app_name, &url).await {
         eprintln!(
             "An existing desktop entry for '{}' was found: {}",
             app_name,
@@ -348,7 +349,7 @@ async fn install_flow(
             .with_default(false)
             .prompt()?
         {
-            let exec = extract_exec_from_desktop(&existing)?;
+            let exec = extract_exec_from_desktop(&existing).await?;
             let kind = infer_kind_from_exec(&exec);
             let entry = AppEntry {
                 name: app_name.to_string(),
@@ -358,7 +359,7 @@ async fn install_flow(
                 browser: browser.name.clone(),
                 kind,
             };
-            save_entry(entry)?;
+            save_entry(entry).await?;
             eprintln!("Reused existing installation.");
             eprintln!("Done.");
             return Ok(());
@@ -391,7 +392,7 @@ async fn install_flow(
             url.clone()
         };
 
-        if can_write_policy(&browser) {
+        if can_write_policy(&browser).await {
             eprintln!(
                 "Valid manifest found. Installing via managed policy (WebAppInstallForceList)."
             );
@@ -401,7 +402,7 @@ async fn install_flow(
             );
             // Check duplicates in the managed policies directory before writing
             if let Some(dir) = &browser.policy_dir {
-                let dups = find_policy_duplicates(dir, &install_url)?;
+                let dups = find_policy_duplicates(dir, &install_url).await?;
                 if !dups.is_empty() {
                     eprintln!("Found existing policy entries for this URL in:");
                     for (p, count) in &dups {
@@ -425,7 +426,8 @@ async fn install_flow(
                 &app_name,
                 &install_url,
                 manifest.as_ref().and_then(|m| m.app_id.as_deref()),
-            )?;
+            )
+            .await?;
             // Use manifest-provided name to match created desktop file, if available
             let managed_name = manifest
                 .as_ref()
@@ -446,8 +448,9 @@ async fn install_flow(
                 Duration::from_secs(timeout_secs),
                 Some(child),
                 manifest.as_ref().and_then(|m| m.app_id.as_deref()),
-            )?;
-            save_entry(entry)?;
+            )
+            .await?;
+            save_entry(entry).await?;
         } else {
             // Verify that we truly cannot write the policy dir and ask for elevation
             let Some(dir) = browser.policy_dir.as_ref() else {
@@ -465,7 +468,7 @@ async fn install_flow(
                 .prompt()?;
             if consent {
                 // Re-exec self with sudo/pkexec, passing computed name and timeout
-                reexec_as_root(&url, &app_name, timeout_secs)?;
+                reexec_as_root(&url, &app_name, timeout_secs).await?;
                 return Ok(());
             } else {
                 // Offer a fallback to per-user --app installation or exit
@@ -485,7 +488,7 @@ async fn install_flow(
                         &browser, &client, &app_name, &url, &html,
                     )
                     .await?;
-                    save_entry(entry)?;
+                    save_entry(entry).await?;
                 } else {
                     return Err(eyre!(
                         "Managed install requested but root access not granted; user chose to exit."
@@ -505,7 +508,7 @@ async fn install_flow(
         let entry =
             create_user_desktop_app_with_cached_html(&browser, &client, &app_name, &url, &html)
                 .await?;
-        save_entry(entry)?;
+        save_entry(entry).await?;
     }
 
     eprintln!("Done.");
@@ -517,7 +520,7 @@ async fn launch_flow(name_opt: Option<String>) -> Result<()> {
     if !reg_path.exists() {
         return Err(eyre!("No registry at {}", reg_path.display()));
     }
-    let data = fs::read_to_string(&reg_path)?;
+    let data = fs::read_to_string(&reg_path).await?;
     let reg: Registry = serde_json::from_str(&data)?;
 
     let name = match name_opt {
@@ -549,7 +552,7 @@ async fn launch_flow(name_opt: Option<String>) -> Result<()> {
         .to_string();
     let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
 
-    let status = Command::new(exe).args(args).spawn()?.wait()?;
+    let status = Command::new(exe).args(args).spawn()?.wait().await?;
     if !status.success() {
         return Err(eyre!("Launch failed with status {}", status));
     }
@@ -562,7 +565,7 @@ async fn list_flow() -> Result<()> {
         println!("No apps installed.");
         return Ok(());
     }
-    let data = fs::read_to_string(&reg_path)?;
+    let data = fs::read_to_string(&reg_path).await?;
     let reg: Registry = serde_json::from_str(&data)?;
     for app in reg.apps.values() {
         println!(
@@ -583,7 +586,7 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     if !reg_path.exists() {
         return Err(eyre!("Registry not found"));
     }
-    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path)?)?;
+    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path).await?)?;
 
     let name = match name_opt {
         Some(n) => n,
@@ -607,12 +610,12 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
 
     if let Some(df) = entry.desktop_file {
         vprintln!("Removing desktop file: {}", df.display());
-        let _ = fs::remove_file(df);
+        let _ = fs::remove_file(df).await?;
     }
     // If this was a managed PWA, also remove the URL from managed policy
     if matches!(entry.kind, AppKind::ManagedPwa) {
         if let Some(dir) = policy_dir_for_browser_name(&entry.browser) {
-            match remove_policy_url(&dir, &entry.url) {
+            match remove_policy_url(&dir, &entry.url).await {
                 Ok(changed) => {
                     if changed > 0 {
                         eprintln!(
@@ -635,7 +638,7 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
             vprintln!("No known policy dir for browser: {}", entry.browser);
         }
     }
-    fs::write(&reg_path, serde_json::to_vec_pretty(&reg)?)?;
+    fs::write(&reg_path, serde_json::to_vec_pretty(&reg)?).await?;
     println!("Removed {}", entry.name);
     Ok(())
 }
@@ -666,7 +669,10 @@ fn http_client(ua: &str) -> Client {
 
 fn make_user_agent(browser: &Browser) -> String {
     // Try to extract version from '<name> <version>' output
-    let output = Command::new(&browser.exe).arg("--version").output().ok();
+    let output = std::process::Command::new(&browser.exe)
+        .arg("--version")
+        .output()
+        .ok();
     let ver = output
         .as_ref()
         .and_then(|o| {
@@ -891,7 +897,7 @@ fn guess_title_from_html(html: &str) -> Option<String> {
 }
 
 fn detect_browser() -> Result<Option<Browser>> {
-    let default = Command::new("xdg-settings")
+    let default = std::process::Command::new("xdg-settings")
         .arg("get")
         .arg("default-web-browser")
         .output()
@@ -1046,19 +1052,19 @@ fn detect_browser() -> Result<Option<Browser>> {
     Ok(chosen)
 }
 
-fn can_write_policy(browser: &Browser) -> bool {
+async fn can_write_policy(browser: &Browser) -> bool {
     if let Some(dir) = &browser.policy_dir {
         // Try to create the directory if it doesn't exist; if this fails with
         // permission denied, we know elevation is required.
-        if fs::create_dir_all(dir).is_err() {
+        if fs::create_dir_all(dir).await.is_err() {
             vprintln!("create_dir_all failed for policy dir: {}", dir.display());
             return false;
         }
         // Try to write a temp file to verify actual write permission
         let test_path = dir.join(".wao-permcheck.tmp");
-        match fs::write(&test_path, b"{}") {
+        match fs::write(&test_path, b"{}").await {
             Ok(_) => {
-                let _ = fs::remove_file(&test_path);
+                let _ = fs::remove_file(&test_path).await;
                 vprintln!("Policy dir writable: {}", dir.display());
                 true
             }
@@ -1072,7 +1078,7 @@ fn can_write_policy(browser: &Browser) -> bool {
     }
 }
 
-fn managed_install(
+async fn managed_install(
     browser: &Browser,
     _app_name: &str,
     url: &str,
@@ -1082,17 +1088,19 @@ fn managed_install(
         .policy_dir
         .as_ref()
         .ok_or_else(|| eyre!("No policy dir"))?;
-    fs::create_dir_all(dir).wrap_err("mkdir policy dir")?;
+    fs::create_dir_all(dir).await.wrap_err("mkdir policy dir")?;
     let policy_file = dir.join("webappopener.json");
 
     // Merge into existing policy file instead of overwriting
     let existing_text = if policy_file.exists() {
-        fs::read_to_string(&policy_file).ok()
+        fs::read_to_string(&policy_file).await.ok()
     } else {
         None
     };
     let merged = upsert_force_list_policy(existing_text.as_deref(), url, app_id)?;
-    fs::write(&policy_file, merged.as_bytes()).wrap_err("write policy file")?;
+    fs::write(&policy_file, merged.as_bytes())
+        .await
+        .wrap_err("write policy file")?;
     eprintln!("Updated policy: {}", policy_file.display());
     vprintln!("Policy JSON: {}", merged);
 
@@ -1164,7 +1172,7 @@ fn upsert_force_list_policy(
     Ok(serde_json::to_string_pretty(&root)?)
 }
 
-fn finalize_after_install(
+async fn finalize_after_install(
     browser: &Browser,
     app_name: &str,
     url: &str,
@@ -1208,11 +1216,12 @@ fn finalize_after_install(
         // Build candidate list and use pure selector
         let mut cands: Vec<DesktopCandidate> = vec![];
         for desktop_dir in &app_dirs {
-            if let Ok(entries) = fs::read_dir(desktop_dir) {
-                for e in entries.flatten() {
+            if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
+                while let Ok(Some(e)) = entries.next_entry().await {
                     let p = e.path();
                     if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                        && let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p))
+                        && let (Ok(txt), Ok(meta)) =
+                            (fs::read_to_string(&p).await, fs::metadata(&p).await)
                         && let Ok(mt) = meta.modified()
                     {
                         cands.push(DesktopCandidate {
@@ -1268,7 +1277,7 @@ fn finalize_after_install(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     pb.finish_and_clear();
 
@@ -1282,11 +1291,11 @@ fn finalize_after_install(
     if found.is_none() {
         let mut paths = vec![];
         for desktop_dir in &app_dirs {
-            if let Ok(entries) = fs::read_dir(desktop_dir) {
-                for e in entries.flatten() {
+            if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
+                while let Ok(Some(e)) = entries.next_entry().await {
                     let p = e.path();
                     if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                        && let Ok(txt) = fs::read_to_string(&p)
+                        && let Ok(txt) = fs::read_to_string(&p).await
                     {
                         let (_, _, _, _, ok) =
                             desktop_file_matches(&txt, app_name, url, expected_app_id);
@@ -1297,18 +1306,18 @@ fn finalize_after_install(
                 }
             }
         }
-        if let Some(best) = pick_best_candidate(&paths, start_time) {
+        if let Some(best) = pick_best_candidate(&paths, start_time).await {
             vprintln!("Fallback picked candidate: {}", best.display());
             found = Some(best);
         }
     }
 
     let (exec_cmd, desktop_file) = if let Some(p) = found {
-        let exec = extract_exec_from_desktop(&p)?;
+        let exec = extract_exec_from_desktop(&p).await?;
         vprintln!("Extracted Exec from managed desktop: {}", exec);
         (exec, Some(p))
     } else if let Some(p) = user_desktop {
-        let exec = extract_exec_from_desktop(&p)?;
+        let exec = extract_exec_from_desktop(&p).await?;
         vprintln!("Extracted Exec from user desktop: {}", exec);
         (exec, Some(p))
     } else {
@@ -1320,7 +1329,7 @@ fn finalize_after_install(
 
     // Patch the desktop file with the user's chosen name and additional metadata
     if let Some(ref desktop_path) = desktop_file
-        && let Err(e) = patch_desktop_file(desktop_path, app_name)
+        && let Err(e) = patch_desktop_file(desktop_path, app_name).await
     {
         vprintln!("Warning: failed to patch desktop file: {}", e);
     }
@@ -1336,8 +1345,8 @@ fn finalize_after_install(
 }
 
 /// Patches a desktop file to use the user's chosen name instead of the URL or manifest name
-fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
-    let content = fs::read_to_string(path)?;
+async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
+    let content = fs::read_to_string(path).await?;
     let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
     let mut modified = false;
 
@@ -1363,7 +1372,7 @@ fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
     }
 
     if modified {
-        fs::write(path, lines.join("\n"))?;
+        fs::write(path, lines.join("\n")).await?;
         vprintln!("[patch] Updated desktop file: {}", path.display());
     }
 
@@ -1455,10 +1464,10 @@ async fn manual_install_flow(
         eprintln!("Found installed PWA: {}", desktop_path.display());
 
         // Extract exec command
-        let exec = extract_exec_from_desktop(&desktop_path)?;
+        let exec = extract_exec_from_desktop(&desktop_path).await?;
 
         // Patch the desktop file with user's chosen name
-        if let Err(e) = patch_desktop_file(&desktop_path, app_name) {
+        if let Err(e) = patch_desktop_file(&desktop_path, app_name).await {
             vprintln!("Warning: failed to patch desktop file name: {}", e);
         }
 
@@ -1492,8 +1501,8 @@ async fn find_new_desktop_file(start_time: SystemTime) -> Option<PathBuf> {
     let mut candidates: Vec<(PathBuf, SystemTime)> = vec![];
 
     for dir in dirs_to_check.into_iter().flatten() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
+        if let Ok(mut entries) = fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
 
                 // Check if it's a .desktop file
@@ -1508,12 +1517,12 @@ async fn find_new_desktop_file(start_time: SystemTime) -> Option<PathBuf> {
                 }
 
                 // Check modification time
-                if let Ok(meta) = fs::metadata(&path)
+                if let Ok(meta) = fs::metadata(&path).await
                     && let Ok(modified) = meta.modified()
                     && modified >= start_time
                 {
                     // Check if it has --app-id in Exec line
-                    if let Ok(content) = fs::read_to_string(&path)
+                    if let Ok(content) = fs::read_to_string(&path).await
                         && content.contains("--app-id=")
                     {
                         candidates.push((path, modified));
@@ -1599,8 +1608,8 @@ async fn prompt_manual_install_options(
     }
 }
 
-fn extract_exec_from_desktop(path: &Path) -> Result<String> {
-    let txt = fs::read_to_string(path)?;
+async fn extract_exec_from_desktop(path: &Path) -> Result<String> {
+    let txt = fs::read_to_string(path).await?;
     for line in txt.lines() {
         if line.starts_with("Exec=") {
             let cmd = line.trim_start_matches("Exec=").trim().to_string();
@@ -1619,14 +1628,15 @@ fn infer_kind_from_exec(exec: &str) -> AppKind {
 }
 
 // Scan all application dirs for an existing matching desktop entry for this app.
-fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<PathBuf> {
+async fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<PathBuf> {
     let mut cands: Vec<DesktopCandidate> = vec![];
     for dir in application_dirs() {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for e in entries.flatten() {
+        if let Ok(mut entries) = fs::read_dir(&dir).await {
+            while let Ok(Some(e)) = entries.next_entry().await {
                 let p = e.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                    && let (Ok(txt), Ok(meta)) = (fs::read_to_string(&p), fs::metadata(&p))
+                    && let (Ok(txt), Ok(meta)) =
+                        (fs::read_to_string(&p).await, fs::metadata(&p).await)
                     && let Ok(mt) = meta.modified()
                 {
                     cands.push(DesktopCandidate {
@@ -1643,15 +1653,15 @@ fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<Path
 }
 
 // Look for duplicate WebAppInstallForceList entries pointing to the same URL in policy dir
-fn find_policy_duplicates(dir: &Path, url: &str) -> Result<Vec<(PathBuf, usize)>> {
+async fn find_policy_duplicates(dir: &Path, url: &str) -> Result<Vec<(PathBuf, usize)>> {
     let mut hits = vec![];
-    let entries = fs::read_dir(dir).wrap_err("read policy dir")?;
-    for e in entries.flatten() {
+    let mut entries = fs::read_dir(dir).await.wrap_err("read policy dir")?;
+    while let Ok(Some(e)) = entries.next_entry().await {
         let p = e.path();
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Ok(txt) = fs::read_to_string(&p).await else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
@@ -1711,15 +1721,15 @@ fn policy_dir_for_browser_name(name: &str) -> Option<PathBuf> {
 }
 
 // Remove the given URL from all policy JSON files inside dir; returns number of files changed
-fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
+async fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
     let mut changed = 0usize;
-    let entries = fs::read_dir(dir).wrap_err("read policy dir")?;
-    for e in entries.flatten() {
+    let mut entries = fs::read_dir(dir).await.wrap_err("read policy dir")?;
+    while let Ok(Some(e)) = entries.next_entry().await {
         let p = e.path();
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Ok(txt) = fs::read_to_string(&p).await else {
             continue;
         };
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&txt) else {
@@ -1732,7 +1742,7 @@ fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
             let before = arr.len();
             arr.retain(|item| item.get("url").and_then(|x| x.as_str()) != Some(url));
             if arr.len() != before {
-                fs::write(&p, serde_json::to_string_pretty(&v)?)?;
+                fs::write(&p, serde_json::to_string_pretty(&v)?).await?;
                 changed += 1;
             }
         }
@@ -1740,22 +1750,22 @@ fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
     Ok(changed)
 }
 
-fn save_entry(entry: AppEntry) -> Result<()> {
-    let mut reg = load_registry()?;
+async fn save_entry(entry: AppEntry) -> Result<()> {
+    let mut reg = load_registry().await?;
     reg.apps.insert(entry.name.to_lowercase(), entry.clone());
     let path = registry_path()?;
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).await?;
     }
-    fs::write(&path, serde_json::to_vec_pretty(&reg)?)?;
+    fs::write(&path, serde_json::to_vec_pretty(&reg)?).await?;
     eprintln!("Saved registry: {}", path.display());
     Ok(())
 }
 
-fn load_registry() -> Result<Registry> {
+async fn load_registry() -> Result<Registry> {
     let path = registry_path()?;
     if path.exists() {
-        let data = fs::read_to_string(&path)?;
+        let data = fs::read_to_string(&path).await?;
         Ok(serde_json::from_str(&data)?)
     } else {
         Ok(Registry::default())
@@ -1816,9 +1826,9 @@ Categories=Network;
     );
 
     let desktop_dir = base.data_dir().join("applications");
-    fs::create_dir_all(&desktop_dir)?;
+    fs::create_dir_all(&desktop_dir).await?;
     let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
-    fs::write(&desktop_file, desktop_contents)?;
+    fs::write(&desktop_file, desktop_contents).await?;
     vprintln!("Wrote desktop file: {}", desktop_file.display());
 
     Ok(AppEntry {
@@ -1895,12 +1905,12 @@ async fn download_icon_png(client: &Client, icon_url: &str) -> Result<PathBuf> {
 
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
     let icons_dir = base.data_dir().join("webappopener").join("icons");
-    fs::create_dir_all(&icons_dir)?;
+    fs::create_dir_all(&icons_dir).await?;
 
     // Generate filename from URL
     let filename = format!("icon_{}.png", std::process::id());
     let path = icons_dir.join(filename);
-    fs::write(&path, &bytes)?;
+    fs::write(&path, &bytes).await?;
 
     vprintln!("Saved icon to: {}", path.display());
     Ok(path)
@@ -1947,9 +1957,9 @@ Categories=Network;
     );
 
     let desktop_dir = base.data_dir().join("applications");
-    fs::create_dir_all(&desktop_dir)?;
+    fs::create_dir_all(&desktop_dir).await?;
     let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
-    fs::write(&desktop_file, desktop_contents)?;
+    fs::write(&desktop_file, desktop_contents).await?;
     vprintln!("Wrote desktop file: {}", desktop_file.display());
 
     // No need to launch the browser for per-user --app entries.
@@ -1994,18 +2004,18 @@ async fn try_fetch_site_icon_from_html(
         .wrap_err("icon body")?;
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
     let icons_dir = base.data_dir().join("webappopener").join("icons");
-    fs::create_dir_all(&icons_dir)?;
+    fs::create_dir_all(&icons_dir).await?;
     let name = icon_url
         .path_segments()
         .and_then(|mut s| s.next_back())
         .unwrap_or("icon.png");
     let path = icons_dir.join(name);
-    fs::write(&path, &bytes)?;
+    fs::write(&path, &bytes).await?;
     vprintln!("Saved icon to: {}", path.display());
     Ok(path)
 }
 
-fn reexec_as_root(url: &str, app_name: &str, timeout: u64) -> Result<()> {
+async fn reexec_as_root(url: &str, app_name: &str, timeout: u64) -> Result<()> {
     use std::process::Stdio as _Stdio;
     let exe = std::env::current_exe().wrap_err("current_exe")?;
     let exe_str = exe.to_string_lossy().to_string();
@@ -2026,6 +2036,7 @@ fn reexec_as_root(url: &str, app_name: &str, timeout: u64) -> Result<()> {
             .stdout(_Stdio::inherit())
             .stderr(_Stdio::inherit())
             .status()
+            .await
             .wrap_err("pkexec failed")?;
         if !status.success() {
             return Err(eyre!("pkexec returned non-zero status: {}", status));
@@ -2042,6 +2053,7 @@ fn reexec_as_root(url: &str, app_name: &str, timeout: u64) -> Result<()> {
             .stdout(_Stdio::inherit())
             .stderr(_Stdio::inherit())
             .status()
+            .await
             .wrap_err("sudo failed")?;
         if !status.success() {
             return Err(eyre!("sudo returned non-zero status: {}", status));
@@ -2182,11 +2194,11 @@ fn desktop_file_matches(
 }
 
 // Choose the best candidate by modified time, preferring files modified after start_time
-fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Option<PathBuf> {
+async fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Option<PathBuf> {
     let mut newer: Vec<(PathBuf, SystemTime)> = vec![];
     let mut all: Vec<(PathBuf, SystemTime)> = vec![];
     for p in paths {
-        if let Ok(meta) = fs::metadata(p)
+        if let Ok(meta) = fs::metadata(p).await
             && let Ok(mt) = meta.modified()
         {
             all.push((p.clone(), mt));
@@ -2288,21 +2300,21 @@ mod tests {
     use super::*;
 
     // Helper to write a desktop file
-    fn write_desktop(path: &Path, name: &str, exec: &str, extra: &str) -> Result<()> {
+    async fn write_desktop(path: &Path, name: &str, exec: &str, extra: &str) -> Result<()> {
         let contents = format!(
             "[Desktop Entry]\nType=Application\nName={}\nExec={}\nTerminal=false\n{}\n",
             name, exec, extra
         );
-        fs::write(path, contents)?;
+        fs::write(path, contents).await?;
         Ok(())
     }
 
-    #[test]
-    fn finalize_picks_new_desktop_with_exact_name() -> Result<()> {
+    #[tokio::test]
+    async fn finalize_picks_new_desktop_with_exact_name() -> Result<()> {
         // Create temp dir for mock applications
         let base_tmp = std::env::temp_dir().join(format!("wao-test-{}", std::process::id()));
         let apps_dir = base_tmp.join("applications");
-        fs::create_dir_all(&apps_dir)?;
+        fs::create_dir_all(&apps_dir).await?;
 
         // Preexisting older desktop with the same Name (should be skipped)
         let old_path = apps_dir.join("chrome-old-Profile_1.desktop");
@@ -2311,33 +2323,35 @@ mod tests {
             "GitHub",
             "/usr/bin/chromium --app-id=oldappid",
             "StartupWMClass=crx_oldappid",
-        )?;
+        )
+        .await?;
 
         // Capture start_time after writing old file to simulate preexisting
         let start_time = SystemTime::now();
 
         // Give the finalize loop a moment, then create the new matching desktop
-        std::thread::sleep(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let new_path = apps_dir.join("chrome-new-Profile_1.desktop");
         write_desktop(
             &new_path,
             "GitHub",
             "/usr/bin/chromium --app-id=newappid",
             "StartupWMClass=crx_newappid",
-        )?;
+        )
+        .await?;
 
         // Now gather candidates and pick best using our helper
         let mut cands = vec![];
-        for e in fs::read_dir(&apps_dir)? {
-            let e = e?;
+        let mut entries = fs::read_dir(&apps_dir).await?;
+        while let Ok(Some(e)) = entries.next_entry().await {
             let p = e.path();
-            let txt = fs::read_to_string(&p)?;
+            let txt = fs::read_to_string(&p).await?;
             let (_, _, _, _, ok) = desktop_file_matches(&txt, "GitHub", "https://github.com", None);
             if ok {
                 cands.push(p);
             }
         }
-        let best = pick_best_candidate(&cands, start_time).expect("best");
+        let best = pick_best_candidate(&cands, start_time).await.expect("best");
         assert_eq!(best, new_path);
         Ok(())
     }
@@ -2435,8 +2449,8 @@ StartupWMClass=crx_ihehdnlfgnppcchlalnajnnkhcaalgij
         assert!(ok); // Accepted because StartupWMClass matches
     }
 
-    #[test]
-    fn patch_desktop_file_preserves_actions() -> Result<()> {
+    #[tokio::test]
+    async fn patch_desktop_file_preserves_actions() -> Result<()> {
         // Test that patching only changes the Name field and preserves Actions
         let txt = r#"[Desktop Entry]
 Name=Original Name
@@ -2452,13 +2466,13 @@ Name=Action Two
 Exec=/usr/bin/chromium --app-id=test --action=2
 "#;
         let temp_dir = std::env::temp_dir().join(format!("wao-patch-test-{}", std::process::id()));
-        fs::create_dir_all(&temp_dir)?;
+        fs::create_dir_all(&temp_dir).await?;
         let desktop_path = temp_dir.join("test.desktop");
-        fs::write(&desktop_path, txt)?;
+        fs::write(&desktop_path, txt).await?;
 
-        patch_desktop_file(&desktop_path, "New Name")?;
+        patch_desktop_file(&desktop_path, "New Name").await?;
 
-        let patched = fs::read_to_string(&desktop_path)?;
+        let patched = fs::read_to_string(&desktop_path).await?;
         assert!(patched.contains("Name=New Name"));
         assert!(!patched.contains("Name=Original Name"));
         assert!(patched.contains("Actions=Action1;Action2"));
@@ -2468,7 +2482,7 @@ Exec=/usr/bin/chromium --app-id=test --action=2
         assert!(patched.contains("Name=Action Two"));
 
         // Cleanup
-        let _ = fs::remove_dir_all(&temp_dir);
+        let _ = fs::remove_dir_all(&temp_dir).await?;
         Ok(())
     }
 
