@@ -1394,47 +1394,47 @@ async fn manual_install_flow(
 }
 
 /// Poll for new desktop files created after start_time
+/// Checks if a file is a valid PWA desktop candidate.
+async fn check_pwa_desktop_candidate(path: &Path, start_time: SystemTime) -> Option<(PathBuf, SystemTime)> {
+    // Check if it's a .desktop file with valid name
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if path.extension().and_then(|s| s.to_str()) != Some("desktop") || !is_pwa_desktop_filename(filename) {
+        return None;
+    }
+
+    // Check modification time
+    let meta = fs::metadata(path).await.ok()?;
+    let modified = meta.modified().ok()?;
+    if modified < start_time {
+        return None;
+    }
+
+    // Check if it has --app-id in Exec line
+    let content = fs::read_to_string(path).await.ok()?;
+    if !content.contains("--app-id=") {
+        return None;
+    }
+
+    Some((path.to_path_buf(), modified))
+}
+
 async fn find_new_desktop_file(start_time: SystemTime) -> Option<PathBuf> {
-    // Directories to check
     let base = BaseDirs::new()?;
     let home = base.home_dir();
 
-    let dirs_to_check = vec![
-        Some(home.join("Desktop")),
-        Some(home.join(".local/share/applications")),
-        Some(home.join("Desktop/shortcuts")),
+    let dirs_to_check = [
+        home.join("Desktop"),
+        home.join(".local/share/applications"),
+        home.join("Desktop/shortcuts"),
     ];
 
-    let mut candidates: Vec<(PathBuf, SystemTime)> = vec![];
+    let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
 
-    for dir in dirs_to_check.into_iter().flatten() {
-        if let Ok(mut entries) = fs::read_dir(&dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-
-                // Check if it's a .desktop file
-                if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
-                    continue;
-                }
-
-                // Check if filename matches Chrome/Chromium pattern
-                let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !is_pwa_desktop_filename(filename) {
-                    continue;
-                }
-
-                // Check modification time
-                if let Ok(meta) = fs::metadata(&path).await
-                    && let Ok(modified) = meta.modified()
-                    && modified >= start_time
-                {
-                    // Check if it has --app-id in Exec line
-                    if let Ok(content) = fs::read_to_string(&path).await
-                        && content.contains("--app-id=")
-                    {
-                        candidates.push((path, modified));
-                    }
-                }
+    for dir in dirs_to_check {
+        let Ok(mut entries) = fs::read_dir(&dir).await else { continue };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Some(candidate) = check_pwa_desktop_candidate(&entry.path(), start_time).await {
+                candidates.push(candidate);
             }
         }
     }
