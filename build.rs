@@ -1,10 +1,72 @@
+//! Build script with quality gate checks.
+//!
+//! Runs rust-code-analysis-cli to check code quality metrics and generates
+//! reports in target/metrics/. Set WAO_QUALITY_GATE=1 to enable.
+
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
+/// Thresholds for quality gate checks.
+const THRESHOLDS: Thresholds = Thresholds {
+    cyclomatic_max: 15.0,
+    cyclomatic_warning: 10.0,
+    cognitive_max: 20.0,
+    cognitive_warning: 15.0,
+    nargs_max: 6.0,
+};
+
+struct Thresholds {
+    cyclomatic_max: f64,
+    cyclomatic_warning: f64,
+    cognitive_max: f64,
+    cognitive_warning: f64,
+    nargs_max: f64,
+}
+
+/// Metrics for a single function/space.
+#[derive(Debug, Clone)]
+struct SpaceMetrics {
+    name: String,
+    cyclomatic: Option<f64>,
+    cognitive: Option<f64>,
+    nargs: Option<f64>,
+    line_count: Option<usize>,
+}
+
+/// Quality issues found in a space.
+#[derive(Debug, Clone)]
+struct QualityIssue {
+    metric_type: String,
+    value: f64,
+    threshold: f64,
+    is_violation: bool,
+}
+
+/// Collected metrics for a single file.
+#[derive(Debug, Default)]
+struct FileMetrics {
+    file_path: PathBuf,
+    spaces: Vec<SpaceMetrics>,
+    issues: Vec<(String, QualityIssue)>, // (space_name, issue)
+    violation_count: usize,
+    warning_count: usize,
+    total_lines: Option<usize>,
+}
+
+/// Overall quality gate result.
+#[derive(Debug)]
+struct QualityReport {
+    timestamp: String,
+    files: Vec<FileMetrics>,
+    total_violations: usize,
+    total_warnings: usize,
+    passed: bool,
+}
+
 fn main() {
-    // Only run quality gate if WAO_QUALITY_GATE is set to 1
     let should_run = env::var("WAO_QUALITY_GATE")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
@@ -16,59 +78,57 @@ fn main() {
 
     println!("cargo:warning=Running code quality gate...");
 
-    // Create output directory in target
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let metrics_dir = Path::new(&out_dir).join("metrics");
+    let target_dir = get_target_dir();
+    let metrics_dir = target_dir.join("metrics");
 
-    // Clean and recreate
     let _ = fs::remove_dir_all(&metrics_dir);
     fs::create_dir_all(&metrics_dir).expect("Failed to create metrics directory");
 
-    // Run rust-code-analysis-cli
+    let temp_output_dir = metrics_dir.join("raw");
+    fs::create_dir_all(&temp_output_dir).expect("Failed to create raw output directory");
+
     let status = Command::new("rust-code-analysis-cli")
-        .args(&[
+        .args([
             "-m",
             "-p",
             "./src",
             "-O",
             "json",
             "-o",
-            metrics_dir.to_str().unwrap(),
+            temp_output_dir.to_str().unwrap(),
         ])
         .status();
 
     match status {
         Ok(s) if s.success() => {
-            // Process all JSON files
-            let mut total_violations = 0;
-            let mut total_warnings = 0;
+            let report = process_metrics_files(&temp_output_dir, &metrics_dir);
 
-            match find_json_files(&metrics_dir) {
-                Ok(files) => {
-                    for file in files {
-                        if let Ok(content) = fs::read_to_string(&file) {
-                            let (violations, warnings) = check_metrics(&content, &file);
-                            total_violations += violations;
-                            total_warnings += warnings;
-                        }
-                    }
-
-                    if total_violations > 0 {
-                        panic!("Quality gate failed: {} violation(s). Fix issues or set WAO_QUALITY_GATE=0 to bypass.", total_violations);
-                    }
-
-                    if total_warnings > 0 {
-                        println!(
-                            "cargo:warning=Quality gate passed with {} warning(s)",
-                            total_warnings
-                        );
-                    } else {
-                        println!("cargo:warning=Quality gate passed!");
-                    }
+            if report.passed {
+                if report.total_warnings > 0 {
+                    println!(
+                        "cargo:warning=Quality gate passed with {} warning(s)",
+                        report.total_warnings
+                    );
+                } else {
+                    println!("cargo:warning=Quality gate passed!");
                 }
-                Err(e) => {
-                    println!("cargo:warning=Could not read metrics files: {}", e);
-                }
+                println!(
+                    "cargo:warning=Report: {}",
+                    metrics_dir.join("report.md").display()
+                );
+            } else {
+                println!(
+                    "cargo:warning=Quality gate FAILED: {} violation(s)",
+                    report.total_violations
+                );
+                println!(
+                    "cargo:warning=Report: {}",
+                    metrics_dir.join("report.md").display()
+                );
+                panic!(
+                    "Quality gate failed: {} violation(s). Fix issues or set WAO_QUALITY_GATE=0 to bypass.",
+                    report.total_violations
+                );
             }
         }
         Ok(_) => {
@@ -81,87 +141,385 @@ fn main() {
     }
 }
 
-fn find_json_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+fn get_target_dir() -> PathBuf {
+    let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
+    let out_path = PathBuf::from(out_dir);
+
+    out_path
+        .ancestors()
+        .nth(3)
+        .expect("Could not find target directory")
+        .to_path_buf()
+}
+
+fn process_metrics_files(raw_dir: &Path, output_dir: &Path) -> QualityReport {
+    let mut report = QualityReport {
+        timestamp: current_timestamp(),
+        files: Vec::new(),
+        total_violations: 0,
+        total_warnings: 0,
+        passed: true,
+    };
+
+    let json_files = find_json_files(raw_dir).expect("Failed to find JSON files");
+
+    for file_path in json_files {
+        if let Ok(content) = fs::read_to_string(&file_path)
+            && let Some(file_metrics) = parse_metrics_file(&content, &file_path)
+        {
+            report.total_violations += file_metrics.violation_count;
+            report.total_warnings += file_metrics.warning_count;
+            report.files.push(file_metrics);
+        }
+    }
+
+    report.passed = report.total_violations == 0;
+
+    generate_markdown_report(&report, output_dir);
+    generate_json_output(&report, output_dir);
+
+    report
+}
+
+fn find_json_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut files = Vec::new();
+
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+
         if path.is_dir() {
             files.extend(find_json_files(&path)?);
         } else if path.extension().map(|e| e == "json").unwrap_or(false) {
             files.push(path);
         }
     }
+
     Ok(files)
 }
 
-fn check_metrics(json_output: &str, file_path: &Path) -> (usize, usize) {
+fn parse_metrics_file(content: &str, _file_path: &Path) -> Option<FileMetrics> {
     use serde_json::Value;
 
-    let data: Value = match serde_json::from_str(json_output) {
-        Ok(v) => v,
-        Err(_) => return (0, 0),
-    };
+    let data: Value = serde_json::from_str(content).ok()?;
+    let mut file_metrics = FileMetrics::default();
 
-    let mut violations = 0;
-    let mut warnings = 0;
+    // Extract file path from the JSON's name field (e.g., "./src/main.rs")
+    let source_path = data
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("unknown");
 
-    // Check for spaces in the output
+    file_metrics.file_path = PathBuf::from(source_path);
+
+    // Parse file-level metrics (for total LOC)
+    if let Some(metrics) = data.get("metrics")
+        && let Some(loc) = metrics.get("loc")
+    {
+        file_metrics.total_lines = loc.get("sloc").and_then(|v| v.as_f64()).map(|v| v as usize);
+    }
+
     if let Some(spaces) = data.get("spaces").and_then(|s| s.as_array()) {
         for space in spaces {
-            if let Some(metrics) = space.get("metrics").and_then(|m| m.as_object()) {
-                let space_name = space
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("unknown");
-
-                // Check cyclomatic complexity
-                if let Some(cyclo) = metrics.get("cyclomatic").and_then(|c| c.as_f64()) {
-                    if cyclo > 15.0 {
-                        println!(
-                            "cargo:warning=VIOLATION: {} has cyclomatic complexity {} > 15",
-                            space_name, cyclo as i32
-                        );
-                        violations += 1;
-                    } else if cyclo > 10.0 {
-                        println!(
-                            "cargo:warning=WARNING: {} has elevated cyclomatic complexity {}",
-                            space_name, cyclo as i32
-                        );
-                        warnings += 1;
-                    }
-                }
-
-                // Check cognitive complexity
-                if let Some(cognitive) = metrics.get("cognitive").and_then(|c| c.as_f64()) {
-                    if cognitive > 20.0 {
-                        println!(
-                            "cargo:warning=VIOLATION: {} has cognitive complexity {} > 20",
-                            space_name, cognitive as i32
-                        );
-                        violations += 1;
-                    } else if cognitive > 15.0 {
-                        println!(
-                            "cargo:warning=WARNING: {} has elevated cognitive complexity {}",
-                            space_name, cognitive as i32
-                        );
-                        warnings += 1;
-                    }
-                }
-
-                // Check nargs (number of arguments)
-                if let Some(nargs) = metrics.get("nargs").and_then(|n| n.as_f64()) {
-                    if nargs > 6.0 {
-                        println!(
-                            "cargo:warning=VIOLATION: {} has {} arguments > 6",
-                            space_name, nargs as i32
-                        );
-                        violations += 1;
-                    }
-                }
+            if let Some(space_metrics) = parse_space_metrics(space) {
+                check_space_quality(&space_metrics, &mut file_metrics);
+                file_metrics.spaces.push(space_metrics);
             }
         }
     }
 
-    (violations, warnings)
+    Some(file_metrics)
+}
+
+fn parse_space_metrics(space: &serde_json::Value) -> Option<SpaceMetrics> {
+    let name = space
+        .get("name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let metrics = space.get("metrics")?;
+
+    // rust-code-analysis-cli provides metrics as objects with "sum" field
+    // e.g., "cyclomatic": {"sum": 15.0, "average": 3.0, ...}
+    let get_metric_sum = |key: &str| {
+        metrics
+            .get(key)
+            .and_then(|m| m.get("sum"))
+            .and_then(|v| v.as_f64())
+    };
+
+    Some(SpaceMetrics {
+        name,
+        cyclomatic: get_metric_sum("cyclomatic"),
+        cognitive: get_metric_sum("cognitive"),
+        nargs: get_metric_sum("nargs"),
+        line_count: get_metric_sum("loc").map(|v| v as usize),
+    })
+}
+
+fn check_space_quality(space_metrics: &SpaceMetrics, file_metrics: &mut FileMetrics) {
+    // Check cyclomatic complexity
+    if let Some(cyclo) = space_metrics.cyclomatic {
+        if cyclo > THRESHOLDS.cyclomatic_max {
+            file_metrics.issues.push((
+                space_metrics.name.clone(),
+                QualityIssue {
+                    metric_type: "cyclomatic".to_string(),
+                    value: cyclo,
+                    threshold: THRESHOLDS.cyclomatic_max,
+                    is_violation: true,
+                },
+            ));
+            file_metrics.violation_count += 1;
+        } else if cyclo > THRESHOLDS.cyclomatic_warning {
+            file_metrics.issues.push((
+                space_metrics.name.clone(),
+                QualityIssue {
+                    metric_type: "cyclomatic".to_string(),
+                    value: cyclo,
+                    threshold: THRESHOLDS.cyclomatic_warning,
+                    is_violation: false,
+                },
+            ));
+            file_metrics.warning_count += 1;
+        }
+    }
+
+    // Check cognitive complexity
+    if let Some(cognitive) = space_metrics.cognitive {
+        if cognitive > THRESHOLDS.cognitive_max {
+            file_metrics.issues.push((
+                space_metrics.name.clone(),
+                QualityIssue {
+                    metric_type: "cognitive".to_string(),
+                    value: cognitive,
+                    threshold: THRESHOLDS.cognitive_max,
+                    is_violation: true,
+                },
+            ));
+            file_metrics.violation_count += 1;
+        } else if cognitive > THRESHOLDS.cognitive_warning {
+            file_metrics.issues.push((
+                space_metrics.name.clone(),
+                QualityIssue {
+                    metric_type: "cognitive".to_string(),
+                    value: cognitive,
+                    threshold: THRESHOLDS.cognitive_warning,
+                    is_violation: false,
+                },
+            ));
+            file_metrics.warning_count += 1;
+        }
+    }
+
+    // Check nargs
+    if let Some(nargs) = space_metrics.nargs
+        && nargs > THRESHOLDS.nargs_max
+    {
+        file_metrics.issues.push((
+            space_metrics.name.clone(),
+            QualityIssue {
+                metric_type: "nargs".to_string(),
+                value: nargs,
+                threshold: THRESHOLDS.nargs_max,
+                is_violation: true,
+            },
+        ));
+        file_metrics.violation_count += 1;
+    }
+}
+
+fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
+    let mut md = String::new();
+
+    // Header
+    md.push_str("# WebAppOpener Quality Gate Report\n\n");
+    md.push_str(&format!("**Generated:** {}\n\n", report.timestamp));
+
+    // Status
+    if report.passed {
+        if report.total_warnings > 0 {
+            md.push_str("## Status: PASSED WITH WARNINGS\n\n");
+        } else {
+            md.push_str("## Status: PASSED\n\n");
+        }
+    } else {
+        md.push_str("## Status: FAILED\n\n");
+    }
+
+    // Summary
+    md.push_str("## Summary\n\n");
+    md.push_str(&format!("- Files analyzed: {}\n", report.files.len()));
+    md.push_str(&format!(
+        "- Total violations: {}\n",
+        report.total_violations
+    ));
+    md.push_str(&format!("- Total warnings: {}\n", report.total_warnings));
+    md.push('\n');
+
+    // File details
+    md.push_str("## File Details\n\n");
+
+    for file in &report.files {
+        let file_name = file.file_path.display();
+        md.push_str(&format!("### {}\n\n", file_name));
+
+        // Get total lines from file-level metrics
+        let total_lines = file.total_lines.unwrap_or(0);
+
+        md.push_str(&format!("- Lines of code: {}\n", total_lines));
+        md.push_str(&format!("- Functions: {}\n", file.spaces.len()));
+
+        if file.violation_count > 0 {
+            md.push_str(&format!("- Violations: {}\n", file.violation_count));
+        }
+        if file.warning_count > 0 {
+            md.push_str(&format!("- Warnings: {}\n", file.warning_count));
+        }
+
+        md.push('\n');
+
+        // Function details
+        if !file.issues.is_empty() {
+            md.push_str("#### Issues\n\n");
+            md.push_str("| Function | Metric | Value | Threshold | Status |\n");
+            md.push_str("|----------|--------|-------|-----------|--------|\n");
+
+            for (space_name, issue) in &file.issues {
+                let status = if issue.is_violation {
+                    "VIOLATION"
+                } else {
+                    "WARNING"
+                };
+                md.push_str(&format!(
+                    "| `{}` | {} | {:.1} | {:.1} | {} |\n",
+                    space_name, issue.metric_type, issue.value, issue.threshold, status
+                ));
+            }
+
+            md.push('\n');
+        }
+    }
+
+    // Violations summary
+    if report.total_violations > 0 {
+        md.push_str("## Violations Found\n\n");
+
+        for file in &report.files {
+            for (space_name, issue) in &file.issues {
+                if issue.is_violation {
+                    let file_name = file.file_path.display();
+                    md.push_str(&format!(
+                        "- `{}::{}`: {} = {:.1} > {:.1}\n",
+                        file_name, space_name, issue.metric_type, issue.value, issue.threshold
+                    ));
+                }
+            }
+        }
+
+        md.push('\n');
+    }
+
+    // Warnings summary
+    if report.total_warnings > 0 {
+        md.push_str("## Warnings\n\n");
+
+        for file in &report.files {
+            for (space_name, issue) in &file.issues {
+                if !issue.is_violation {
+                    let file_name = file.file_path.display();
+                    md.push_str(&format!(
+                        "- `{}::{}`: {} = {:.1} > {:.1}\n",
+                        file_name, space_name, issue.metric_type, issue.value, issue.threshold
+                    ));
+                }
+            }
+        }
+
+        md.push('\n');
+    }
+
+    // Thresholds
+    md.push_str("## Thresholds\n\n");
+    md.push_str(&format!(
+        "- Cyclomatic complexity: {} (warning: {})\n",
+        THRESHOLDS.cyclomatic_max, THRESHOLDS.cyclomatic_warning
+    ));
+    md.push_str(&format!(
+        "- Cognitive complexity: {} (warning: {})\n",
+        THRESHOLDS.cognitive_max, THRESHOLDS.cognitive_warning
+    ));
+    md.push_str(&format!(
+        "- Number of arguments: {}\n",
+        THRESHOLDS.nargs_max
+    ));
+
+    let report_path = output_dir.join("report.md");
+    fs::write(&report_path, md).expect("Failed to write markdown report");
+}
+
+fn generate_json_output(report: &QualityReport, output_dir: &Path) {
+    use serde_json::json;
+
+    let mut files = Vec::new();
+
+    for file in &report.files {
+        let mut spaces = Vec::new();
+        let mut issues = Vec::new();
+
+        for space in &file.spaces {
+            spaces.push(json!({
+                "name": space.name,
+                "cyclomatic": space.cyclomatic,
+                "cognitive": space.cognitive,
+                "nargs": space.nargs,
+                "line_count": space.line_count,
+            }));
+        }
+
+        for (space_name, issue) in &file.issues {
+            issues.push(json!({
+                "function": space_name,
+                "metric": issue.metric_type,
+                "value": issue.value,
+                "threshold": issue.threshold,
+                "is_violation": issue.is_violation,
+            }));
+        }
+
+        files.push(json!({
+            "file": file.file_path.display().to_string(),
+            "spaces": spaces,
+            "issues": issues,
+            "violation_count": file.violation_count,
+            "warning_count": file.warning_count,
+        }));
+    }
+
+    let output = json!({
+        "timestamp": report.timestamp,
+        "passed": report.passed,
+        "total_violations": report.total_violations,
+        "total_warnings": report.total_warnings,
+        "files_analyzed": report.files.len(),
+        "files": files,
+    });
+
+    let json_path = output_dir.join("latest.json");
+    fs::write(&json_path, serde_json::to_string_pretty(&output).unwrap())
+        .expect("Failed to write JSON output");
+}
+
+fn current_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now();
+    let since_epoch = now.duration_since(UNIX_EPOCH).expect("Time went backwards");
+    let secs = since_epoch.as_secs();
+
+    // Format as YYYY-MM-DD HH:MM:SS
+    let datetime = chrono::DateTime::from_timestamp(secs as i64, 0).expect("Invalid timestamp");
+
+    datetime.format("%Y-%m-%d %H:%M:%S").to_string()
 }
