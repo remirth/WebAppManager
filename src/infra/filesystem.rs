@@ -41,3 +41,40 @@ pub fn application_dirs() -> Vec<PathBuf> {
     dirs.retain(|d| d.exists());
     dirs
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_application_dirs_returns_non_empty() {
+        let dirs = application_dirs();
+        // Should return at least some directories on any Linux system
+        assert!(
+            !dirs.is_empty(),
+            "application_dirs should return at least one directory"
+        );
+    }
+
+    #[test]
+    fn test_application_dirs_returns_existing_dirs() {
+        let dirs = application_dirs();
+        // All returned directories should exist
+        for dir in &dirs {
+            assert!(dir.exists(), "Directory should exist: {:?}", dir);
+        }
+    }
+
+    #[test]
+    fn test_application_dirs_contains_applications_paths() {
+        let dirs = application_dirs();
+        // Should contain paths that end with "applications"
+        let has_apps_dir = dirs
+            .iter()
+            .any(|d| d.to_string_lossy().contains("applications"));
+        assert!(
+            has_apps_dir,
+            "Should contain at least one 'applications' directory"
+        );
+    }
+}
