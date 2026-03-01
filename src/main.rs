@@ -699,37 +699,11 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     Ok(())
 }
 
-async fn discover_manifest_from_html(
-    client: &Client,
-    page_url: &str,
-    html: &str,
-) -> Result<ManifestInfo> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse(r#"link[rel="manifest"]"#).unwrap();
-    let Some(link) = doc.select(&sel).next() else {
-        return Err(eyre!("No <link rel=\"manifest\">"));
-    };
-    let href = link
-        .value()
-        .attr("href")
-        .ok_or_else(|| eyre!("manifest link missing href"))?;
-    let base = Url::parse(page_url)?;
-    let manifest_url = base.join(href)?;
-    let text = client
-        .get(manifest_url.as_str())
-        .send()
-        .await
-        .wrap_err("GET manifest")?
-        .error_for_status()
-        .wrap_err("manifest HTTP status")?
-        .text()
-        .await
-        .wrap_err("manifest read")?;
-    let v: serde_json::Value = serde_json::from_str(&text).wrap_err("parse manifest json")?;
-    let name = v
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+/// Parses manifest JSON into ManifestInfo.
+fn parse_manifest_json(json: &str) -> Result<ManifestInfo> {
+    let v: serde_json::Value = serde_json::from_str(json).wrap_err("parse manifest json")?;
+
+    let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
     let short_name = v
         .get("short_name")
         .and_then(|x| x.as_str())
@@ -750,6 +724,46 @@ async fn discover_manifest_from_html(
         start_url,
         app_id,
     })
+}
+
+/// Extracts manifest URL from HTML document.
+fn extract_manifest_url(html: &str, page_url: &str) -> Result<String> {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse(r#"link[rel="manifest"]"#).unwrap();
+
+    let link = doc
+        .select(&sel)
+        .next()
+        .ok_or_else(|| eyre!("No <link rel=\"manifest\">"))?;
+
+    let href = link
+        .value()
+        .attr("href")
+        .ok_or_else(|| eyre!("manifest link missing href"))?;
+
+    let base = Url::parse(page_url)?;
+    Ok(base.join(href)?.to_string())
+}
+
+async fn discover_manifest_from_html(
+    client: &Client,
+    page_url: &str,
+    html: &str,
+) -> Result<ManifestInfo> {
+    let manifest_url = extract_manifest_url(html, page_url)?;
+
+    let text = client
+        .get(&manifest_url)
+        .send()
+        .await
+        .wrap_err("GET manifest")?
+        .error_for_status()
+        .wrap_err("manifest HTTP status")?
+        .text()
+        .await
+        .wrap_err("manifest read")?;
+
+    parse_manifest_json(&text)
 }
 
 // Attempt to fetch /manifest.json directly at site root
