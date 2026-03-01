@@ -212,3 +212,116 @@ pub fn infer_kind_from_exec(exec: &str) -> super::AppKind {
         super::AppKind::AppWindow
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_url_with_https() {
+        assert_eq!(
+            normalize_url("https://example.com").unwrap(),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn test_normalize_url_with_http() {
+        assert_eq!(
+            normalize_url("http://example.com").unwrap(),
+            "http://example.com"
+        );
+    }
+
+    #[test]
+    fn test_normalize_url_without_scheme() {
+        assert_eq!(
+            normalize_url("example.com").unwrap(),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_name_with_special_chars() {
+        assert_eq!(sanitize_name("My App!"), "MyApp");
+        assert_eq!(sanitize_name("test@123"), "test123");
+        assert_eq!(sanitize_name("app-name_test"), "app-name_test");
+    }
+
+    #[test]
+    fn test_sanitize_name_empty() {
+        assert_eq!(sanitize_name("!!!"), "app");
+        assert_eq!(sanitize_name(""), "app");
+    }
+
+    #[test]
+    fn test_guess_title_from_html() {
+        let html = "<html><head><title>My Website</title></head><body></body></html>";
+        assert_eq!(guess_title_from_html(html), Some("My Website".to_string()));
+    }
+
+    #[test]
+    fn test_guess_title_from_html_no_title() {
+        let html = "<html><head></head><body></body></html>";
+        assert_eq!(guess_title_from_html(html), None);
+    }
+
+    #[test]
+    fn test_is_pwa_desktop_filename() {
+        assert!(is_pwa_desktop_filename("chrome-abc123-Profile_1.desktop"));
+        assert!(is_pwa_desktop_filename("chromium-def456-Profile_2.desktop"));
+        assert!(!is_pwa_desktop_filename("firefox.desktop"));
+        assert!(!is_pwa_desktop_filename("random.desktop"));
+    }
+
+    #[test]
+    fn test_infer_kind_from_exec() {
+        assert_eq!(
+            infer_kind_from_exec("chrome --app-id=abc123"),
+            super::super::AppKind::ManagedPwa
+        );
+        assert_eq!(
+            infer_kind_from_exec("chrome --app=https://example.com"),
+            super::super::AppKind::AppWindow
+        );
+    }
+
+    #[test]
+    fn test_upsert_force_list_policy_adds_new() {
+        let result = upsert_force_list_policy(None, "https://example.com", None).unwrap();
+        assert!(result.contains("https://example.com"));
+        assert!(result.contains("WebAppInstallForceList"));
+    }
+
+    #[test]
+    fn test_upsert_force_list_policy_dedups() {
+        let existing = r#"{"WebAppInstallForceList": [{"url": "https://example.com", "default_launch_container": "window"}]}"#;
+        let result = upsert_force_list_policy(Some(existing), "https://example.com", None).unwrap();
+        // Should not duplicate the entry
+        let count = result.matches("https://example.com").count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_desktop_file_matches_by_name() {
+        let txt = "Name=MyApp\nExec=chrome --app-id=abc123\n";
+        let (name_ok, _, _, _, overall) = desktop_file_matches(txt, "MyApp", "https://example.com", None);
+        assert!(name_ok);
+        assert!(overall);
+    }
+
+    #[test]
+    fn test_desktop_file_matches_by_url_in_name() {
+        let txt = "Name=https://example.com\nExec=chrome --app-id=abc123\n";
+        let (_, matched_url, _, _, overall) = desktop_file_matches(txt, "Test", "https://example.com", None);
+        assert!(matched_url);
+        assert!(overall);
+    }
+
+    #[test]
+    fn test_desktop_file_matches_rejects_default_profile() {
+        let txt = "Name=MyApp\nExec=chrome --app-id=abc123 --profile-directory=Default\n";
+        let (_, _, _, _, overall) = desktop_file_matches(txt, "MyApp", "https://example.com", None);
+        assert!(!overall);
+    }
+}
