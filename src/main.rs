@@ -80,45 +80,54 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    color_eyre::install().ok(); // no-op if unavailable
-    let cli = Cli::parse();
-    // Auto-enable verbose when built in debug or when WAO_DEV/WAO_VERBOSE env is set
-    let env_verbose = std::env::var("WAO_VERBOSE")
+/// Parses boolean from environment variable.
+fn parse_env_bool(var: &str) -> bool {
+    std::env::var(var)
         .ok()
         .map(|v| {
             let vl = v.to_ascii_lowercase();
             vl == "1" || vl == "true" || vl == "yes"
         })
-        .unwrap_or(false);
-    let env_dev = std::env::var("WAO_DEV")
-        .ok()
-        .map(|v| {
-            let vl = v.to_ascii_lowercase();
-            vl == "1" || vl == "true" || vl == "yes"
-        })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+/// Initializes global settings from CLI and environment.
+fn initialize_settings(cli: &Cli) {
+    let env_verbose = parse_env_bool("WAO_VERBOSE");
+    let env_dev = parse_env_bool("WAO_DEV");
     let dev_build = cfg!(debug_assertions);
+
     VERBOSE.store(
         cli.verbose || env_verbose || env_dev || dev_build,
         Ordering::Relaxed,
     );
     TRACE_FETCH.store(cli.trace_fetch, Ordering::Relaxed);
     TRACE_DEVTOOLS.store(cli.trace_devtools, Ordering::Relaxed);
+
     if VERBOSE.load(Ordering::Relaxed) {
         eprintln!(
             "[wao] Verbose mode enabled (dev_build={}, env_dev={}, env_verbose={}, cli={})",
             dev_build, env_dev, env_verbose, cli.verbose
         );
     }
-    match cli.command {
-        Commands::Install { url, timeout, name } => install_flow(url, timeout, name).await?,
-        Commands::Launch { name } => launch_flow(name).await?,
-        Commands::List => list_flow().await?,
-        Commands::Remove { name } => remove_flow(name).await?,
+}
+
+/// Dispatches CLI commands to appropriate handlers.
+async fn dispatch_command(command: Commands) -> Result<()> {
+    match command {
+        Commands::Install { url, timeout, name } => install_flow(url, timeout, name).await,
+        Commands::Launch { name } => launch_flow(name).await,
+        Commands::List => list_flow().await,
+        Commands::Remove { name } => remove_flow(name).await,
     }
-    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    color_eyre::install().ok();
+    let cli = Cli::parse();
+    initialize_settings(&cli);
+    dispatch_command(cli.command).await
 }
 
 /// Collects initial inputs for installation.
