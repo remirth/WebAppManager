@@ -18,6 +18,10 @@ use tokio::fs;
 use tokio::process::{Child, Command};
 use url::Url;
 
+mod app;
+mod domain;
+mod infra;
+
 // Return all application directories to search for .desktop files
 fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -102,34 +106,8 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AppEntry {
-    name: String,
-    url: String,
-    exec: String,
-    desktop_file: Option<PathBuf>,
-    browser: String,
-    kind: AppKind,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AppKind {
-    ManagedPwa,
-    AppWindow,
-}
-
-#[derive(Debug, Clone)]
-struct Browser {
-    name: String,
-    exe: PathBuf,
-    policy_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Registry {
-    apps: BTreeMap<String, AppEntry>, // key: lowercased name
-}
+// Import domain types
+use domain::{AppEntry, AppKind, Browser, DesktopCandidate, ManifestInfo, Registry};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -750,14 +728,6 @@ async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
     }
     let text = resp.text().await.wrap_err("read body")?;
     Ok(text)
-}
-
-#[derive(Debug, Clone, Default)]
-struct ManifestInfo {
-    name: Option<String>,
-    short_name: Option<String>,
-    start_url: Option<String>,
-    app_id: Option<String>,
 }
 
 async fn discover_manifest_from_html(
@@ -2212,13 +2182,6 @@ async fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Optio
         v.into_iter().map(|(p, _)| p).next_back()
     };
     pick(newer).or_else(|| pick(all))
-}
-
-#[derive(Debug, Clone)]
-struct DesktopCandidate {
-    path: PathBuf,
-    text: String,
-    modified: SystemTime,
 }
 
 fn exec_from_text(txt: &str) -> Option<String> {
