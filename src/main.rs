@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use directories::{BaseDirs, ProjectDirs};
+use directories::BaseDirs;
 use eyre::{Result, WrapErr, eyre};
 use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
@@ -26,7 +26,7 @@ use domain::{
 };
 use infra::{
     application_dirs, download_icon_png, fetch_dashboard_icon, fetch_page_html, http_client,
-    make_user_agent,
+    make_user_agent, registry_path, save_entry,
 };
 
 #[derive(Parser, Debug)]
@@ -1491,34 +1491,6 @@ async fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
         }
     }
     Ok(changed)
-}
-
-async fn save_entry(entry: AppEntry) -> Result<()> {
-    let mut reg = load_registry().await?;
-    reg.apps.insert(entry.name.to_lowercase(), entry.clone());
-    let path = registry_path()?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).await?;
-    }
-    fs::write(&path, serde_json::to_vec_pretty(&reg)?).await?;
-    eprintln!("Saved registry: {}", path.display());
-    Ok(())
-}
-
-async fn load_registry() -> Result<Registry> {
-    let path = registry_path()?;
-    if path.exists() {
-        let data = fs::read_to_string(&path).await?;
-        Ok(serde_json::from_str(&data)?)
-    } else {
-        Ok(Registry::default())
-    }
-}
-
-fn registry_path() -> Result<PathBuf> {
-    let proj = ProjectDirs::from("dev", "WebAppOpener", "WebAppOpener")
-        .ok_or_else(|| eyre!("Could not resolve config dir"))?;
-    Ok(proj.config_dir().join("registry.json"))
 }
 
 /// Creates a user desktop app with optional custom icon

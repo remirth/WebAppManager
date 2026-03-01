@@ -18,3 +18,4 @@ pub mod registry;
 // Re-export commonly used functions
 pub use filesystem::application_dirs;
 pub use http::{download_icon_png, fetch_dashboard_icon, fetch_page_html, http_client, make_user_agent};
+pub use registry::{load_registry, registry_path, save_entry};
