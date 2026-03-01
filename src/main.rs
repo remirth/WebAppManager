@@ -1,55 +1,31 @@
 use clap::{Parser, Subcommand};
-use directories::{BaseDirs, ProjectDirs};
+use directories::BaseDirs;
 use eyre::{Result, WrapErr, eyre};
-use indicatif::{ProgressBar, ProgressStyle};
 use inquire::{Confirm, Select, Text};
-use regex::Regex;
 use reqwest::Client;
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use scraper::{Html, Selector};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::process::{Child, Command};
+use tracing::{debug, info};
 use url::Url;
 
-// Return all application directories to search for .desktop files
-fn application_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    // XDG_DATA_HOME
-    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(xdg_home).join("applications"));
-    } else if let Some(base) = BaseDirs::new() {
-        dirs.push(base.data_dir().join("applications"));
-    }
-    // XDG_DATA_DIRS (colon-separated)
-    let xdg_dirs = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
-    for p in xdg_dirs.split(':') {
-        if !p.trim().is_empty() {
-            dirs.push(PathBuf::from(p).join("applications"));
-        }
-    }
-    // Snap and Flatpak common locations
-    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
-    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
-    if let Some(base) = BaseDirs::new() {
-        dirs.push(
-            base.home_dir()
-                .join(".local/share/flatpak/exports/share/applications"),
-        );
-    }
-    // Deduplicate and retain existing
-    dirs.sort();
-    dirs.dedup();
-    dirs.retain(|d| d.exists());
-    dirs
-}
+mod app;
+mod domain;
+mod infra;
+
+use domain::{
+    desktop_file_matches, guess_title_from_html, infer_kind_from_exec, is_pwa_desktop_filename,
+    normalize_url, sanitize_name, upsert_force_list_policy, AppEntry, AppKind, Browser,
+    DesktopCandidate, ManifestInfo, Registry,
+};
+use infra::{
+    application_dirs, collect_desktop_candidates, download_icon_png, fetch_dashboard_icon,
+    fetch_page_html, http_client, make_user_agent, registry_path, save_entry,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "WebAppOpener")]
@@ -71,19 +47,6 @@ struct Cli {
     command: Commands,
 }
 
-pub static VERBOSE: AtomicBool = AtomicBool::new(false);
-static TRACE_FETCH: AtomicBool = AtomicBool::new(false);
-static TRACE_DEVTOOLS: AtomicBool = AtomicBool::new(false);
-
-#[macro_export]
-macro_rules! vprintln {
-    ($($t:tt)*) => {
-        if $crate::VERBOSE.load(Ordering::Relaxed) {
-            eprintln!($($t)*);
-        }
-    }
-}
-
 #[derive(Subcommand, Debug)]
 enum Commands {
     Install {
@@ -102,207 +65,161 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AppEntry {
-    name: String,
-    url: String,
-    exec: String,
-    desktop_file: Option<PathBuf>,
-    browser: String,
-    kind: AppKind,
+/// Initializes tracing with appropriate log level based on CLI arguments.
+fn init_tracing(cli: &Cli) {
+    use tracing_subscriber::{fmt, EnvFilter};
+
+    let env_dev = std::env::var("WAO_DEV")
+        .ok()
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let dev_build = cfg!(debug_assertions);
+    let verbose = cli.verbose || env_dev || dev_build;
+
+    let filter = if verbose {
+        EnvFilter::new("debug")
+    } else {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+    };
+
+    fmt::Subscriber::builder()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_thread_ids(false)
+        .with_file(false)
+        .with_line_number(false)
+        .with_level(true)
+        .init();
+
+    if verbose {
+        info!("Verbose mode enabled (dev_build={}, env_dev={}, cli={})", dev_build, env_dev, cli.verbose);
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AppKind {
-    ManagedPwa,
-    AppWindow,
-}
-
-#[derive(Debug, Clone)]
-struct Browser {
-    name: String,
-    exe: PathBuf,
-    policy_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Registry {
-    apps: BTreeMap<String, AppEntry>, // key: lowercased name
+/// Dispatches CLI commands to appropriate handlers.
+async fn dispatch_command(command: Commands) -> Result<()> {
+    match command {
+        Commands::Install { url, timeout, name } => install_flow(url, timeout, name).await,
+        Commands::Launch { name } => launch_flow(name).await,
+        Commands::List => list_flow().await,
+        Commands::Remove { name } => remove_flow(name).await,
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    color_eyre::install().ok(); // no-op if unavailable
+    color_eyre::install().ok();
     let cli = Cli::parse();
-    // Auto-enable verbose when built in debug or when WAO_DEV/WAO_VERBOSE env is set
-    let env_verbose = std::env::var("WAO_VERBOSE")
-        .ok()
-        .map(|v| {
-            let vl = v.to_ascii_lowercase();
-            vl == "1" || vl == "true" || vl == "yes"
-        })
-        .unwrap_or(false);
-    let env_dev = std::env::var("WAO_DEV")
-        .ok()
-        .map(|v| {
-            let vl = v.to_ascii_lowercase();
-            vl == "1" || vl == "true" || vl == "yes"
-        })
-        .unwrap_or(false);
-    let dev_build = cfg!(debug_assertions);
-    VERBOSE.store(
-        cli.verbose || env_verbose || env_dev || dev_build,
-        Ordering::Relaxed,
-    );
-    TRACE_FETCH.store(cli.trace_fetch, Ordering::Relaxed);
-    TRACE_DEVTOOLS.store(cli.trace_devtools, Ordering::Relaxed);
-    if VERBOSE.load(Ordering::Relaxed) {
-        eprintln!(
-            "[wao] Verbose mode enabled (dev_build={}, env_dev={}, env_verbose={}, cli={})",
-            dev_build, env_dev, env_verbose, cli.verbose
-        );
-    }
-    match cli.command {
-        Commands::Install { url, timeout, name } => install_flow(url, timeout, name).await?,
-        Commands::Launch { name } => launch_flow(name).await?,
-        Commands::List => list_flow().await?,
-        Commands::Remove { name } => remove_flow(name).await?,
-    }
-    Ok(())
+    init_tracing(&cli);
+    dispatch_command(cli.command).await
 }
 
-async fn install_flow(
-    url_opt: Option<String>,
-    timeout_secs: u64,
-    name_opt: Option<String>,
-) -> Result<()> {
-    let url = match url_opt {
+/// Collects initial inputs for installation.
+async fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
+    let url_input = match url_opt {
         Some(u) => u,
         None => Text::new("Enter URL to install:").prompt()?,
     };
-    let url = normalize_url(&url)?;
-    vprintln!("Install requested for URL: {}", url);
+    let url = normalize_url(&url_input)?;
+    debug!("Install requested for URL: {}", url);
+    Ok((url_input, url))
+}
 
-    // Detect browser first to build UA
-    let browser =
-        detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
-    eprintln!(
-        "Using browser: {} ({})",
-        browser.name,
-        browser.exe.display()
-    );
-    vprintln!("Policy dir: {:?}", browser.policy_dir);
+/// Discovers manifest through multiple methods.
+async fn discover_manifest(
+    client: &Client,
+    url: &str,
+    html: &str,
+) -> (Option<ManifestInfo>, bool) {
+    // Try HTML discovery first
+    let mut manifest = discover_manifest_from_html(client, url, html).await.ok();
+    let mut has_manifest = manifest.is_some();
 
-    let ua = make_user_agent(&browser);
-    vprintln!("UA: {}", ua);
-    let client = http_client(&ua);
-    let html = match fetch_page_html(&client, &url).await {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("\n⚠️  Warning: Could not automatically fetch page content.");
-            eprintln!("   This may be due to authentication requirements or bot protection.");
-            vprintln!("   Error details: {}", e);
-            String::new() // Empty HTML - will prompt user for manual input
+    // Try default /manifest.json path
+    if !has_manifest
+        && let Ok(mi) = try_fetch_default_manifest(client, url).await {
+            manifest = Some(mi);
+            has_manifest = true;
         }
-    };
 
-    // Check manifest using cached HTML
-    let mut manifest = discover_manifest_from_html(&client, &url, &html).await.ok();
-    // Check default /manifest.json first (fast-path)
-    if manifest.is_none()
-        && let Ok(mi) = try_fetch_default_manifest(&client, &url).await
-    {
-        manifest = Some(mi);
+    debug!("Manifest detected: {}", has_manifest);
+    (manifest, has_manifest)
+}
+
+/// Handles manual manifest URL input when auto-discovery fails.
+async fn handle_manual_manifest_input(
+    client: &Client,
+    browser: &Browser,
+    url: &str,
+    name_opt: Option<String>,
+) -> Result<Option<(ManifestInfo, Option<String>)>> {
+    eprintln!("\nNo manifest found automatically.");
+
+    let manifest_url = Text::new("Manifest URL (press Enter to skip):")
+        .with_initial_value(&format!("{}/manifest.json", url.trim_end_matches('/')))
+        .prompt()?;
+
+    if manifest_url.is_empty() {
+        return Ok(None);
     }
 
-    let mut has_manifest = manifest.is_some();
-    vprintln!("Manifest detected: {}", has_manifest);
+    match try_fetch_manifest_directly(client, &manifest_url).await {
+        Ok(m) => {
+            eprintln!("Manifest fetched successfully!");
+            let name_override = m.name.clone();
+            Ok(Some((m, name_override)))
+        }
+        Err(e) => {
+            eprintln!("Could not fetch manifest: {}", e);
+            eprintln!("Manifest may require authentication. Proceeding with manual installation...\n");
 
-    // If no manifest found and HTML is empty, prompt user for manual input FIRST
-    let mut app_name_override = None;
-    if manifest.is_none() && html.is_empty() {
-        eprintln!("\nNo manifest found automatically.");
+            let manual_name = name_opt.unwrap_or_else(|| {
+                Text::new("App name:")
+                    .with_initial_value(url)
+                    .prompt()
+                    .unwrap_or_else(|_| url.to_string())
+            });
 
-        // Ask for manifest URL directly
-        let manifest_url = Text::new("Manifest URL (press Enter to skip):")
-            .with_initial_value(&format!("{}/manifest.json", url.trim_end_matches('/')))
-            .prompt()?;
-
-        if !manifest_url.is_empty() {
-            // Try to fetch manifest with reqwest
-            match try_fetch_manifest_directly(&client, &manifest_url).await {
-                Ok(m) => {
-                    manifest = Some(m);
-                    has_manifest = true;
-                    eprintln!("Manifest fetched successfully!");
-                    // Use manifest name as default but still ask user
-                    if let Some(ref m) = manifest
-                        && let Some(ref name) = m.name
-                    {
-                        app_name_override = Some(name.clone());
-                    }
+            match manual_install_flow(browser, url, &manual_name).await? {
+                Some(entry) => {
+                    save_entry(entry).await?;
+                    eprintln!("Done.");
+                    Ok(None) // Signal completion
                 }
-                Err(e) => {
-                    eprintln!("Could not fetch manifest: {}", e);
-                    eprintln!(
-                        "Manifest may require authentication. Proceeding with manual installation...\n"
-                    );
-
-                    // Need to get app name first for manual install
-                    let manual_name = if let Some(n) = name_opt.clone() {
-                        n
-                    } else {
-                        Text::new("App name:").with_initial_value(&url).prompt()?
-                    };
-
-                    // Launch manual install flow
-                    match manual_install_flow(&browser, &url, &manual_name).await? {
+                None => {
+                    match prompt_manual_install_options(browser, url, &manual_name, client).await? {
                         Some(entry) => {
                             save_entry(entry).await?;
                             eprintln!("Done.");
-                            return Ok(());
+                            Ok(None) // Signal completion
                         }
-                        None => {
-                            // No desktop file found, show options
-                            match prompt_manual_install_options(
-                                &browser,
-                                &url,
-                                &manual_name,
-                                &client,
-                            )
-                            .await?
-                            {
-                                Some(entry) => {
-                                    save_entry(entry).await?;
-                                    eprintln!("Done.");
-                                    return Ok(());
-                                }
-                                None => return Ok(()),
-                            }
-                        }
+                        None => Ok(None), // Signal completion
                     }
                 }
             }
-        } else {
-            // User skipped manifest URL - will create --app link below
-            eprintln!(
-                "Skipping manifest. Will create desktop shortcut with provided information..."
-            );
         }
     }
+}
 
-    // Derive app name
-    let suggested = if let Some(ref name) = app_name_override {
-        name.clone()
-    } else if let Some(ref m) = manifest {
+/// Resolves the app name from manifest, override, or HTML.
+fn resolve_app_name(
+    manifest: Option<&ManifestInfo>,
+    app_name_override: Option<&str>,
+    html: &str,
+    url: &str,
+    name_opt: Option<String>,
+) -> Result<String> {
+    let suggested = if let Some(name) = app_name_override {
+        name.to_string()
+    } else if let Some(m) = manifest {
         m.name
             .clone()
             .or_else(|| m.short_name.clone())
-            .unwrap_or_else(|| guess_title_from_html(&html).unwrap_or_else(|| url.clone()))
+            .unwrap_or_else(|| guess_title_from_html(html).unwrap_or_else(|| url.to_string()))
     } else {
-        guess_title_from_html(&html).unwrap_or_else(|| url.clone())
+        guess_title_from_html(html).unwrap_or_else(|| url.to_string())
     };
+
     let app_name = if let Some(n) = name_opt {
         n
     } else {
@@ -310,41 +227,50 @@ async fn install_flow(
             .with_initial_value(&suggested)
             .prompt()?
     };
-    vprintln!("Resolved app name: {}", app_name);
 
-    // If user skipped manifest URL earlier, create --app link now
-    if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
-        eprintln!("\nCreating desktop shortcut with provided information...\n");
+    debug!("Resolved app name: {}", app_name);
+    Ok(app_name)
+}
 
-        // Try to fetch icon from dashboardicons.com in the background
-        let suggested_icon = fetch_dashboard_icon(&client, &app_name).await.ok();
+/// Creates a simple --app desktop entry without manifest.
+async fn create_simple_app_entry(
+    browser: &Browser,
+    client: &Client,
+    app_name: &str,
+    url: &str,
+) -> Result<AppEntry> {
+    eprintln!("\nCreating desktop shortcut with provided information...\n");
 
-        let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
-            .with_initial_value(&suggested_icon.unwrap_or_default())
-            .prompt()?;
+    let suggested_icon = fetch_dashboard_icon(client, app_name).await.ok();
+    let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
+        .with_initial_value(&suggested_icon.unwrap_or_default())
+        .prompt()?;
 
-        // Download icon if provided (PNG only)
-        let icon_path = if !icon_url.is_empty() {
-            download_icon_png(&client, &icon_url).await.ok()
-        } else {
-            None
-        };
+    let icon_path = if !icon_url.is_empty() {
+        download_icon_png(client, &icon_url).await.ok()
+    } else {
+        None
+    };
 
-        // Create --app desktop entry
-        let entry = create_user_desktop_app_with_icon(&browser, &app_name, &url, icon_path).await?;
+    let entry = create_user_desktop_app_with_icon(browser, app_name, url, icon_path).await?;
+    save_entry(entry.clone()).await?;
+    eprintln!("Created desktop shortcut for '{}'.", app_name);
+    Ok(entry)
+}
 
-        save_entry(entry).await?;
-        eprintln!("Created desktop shortcut for '{}'.", app_name);
-        return Ok(());
-    }
-
-    // Pre-flight: if a matching desktop entry already exists, offer to reuse instead of reinstalling
-    if let Some(existing) = scan_existing_desktop(&app_name, &url).await {
+/// Checks for existing installation and offers to reuse.
+async fn check_existing_installation(
+    app_name: &str,
+    url: &str,
+    browser: &Browser,
+) -> Result<Option<AppEntry>> {
+    if let Some(existing) = scan_existing_desktop(app_name, url).await {
         eprintln!(
             "An existing desktop entry for '{}' was found: {}",
             app_name,
             existing.display()
         );
+
         if !Confirm::new("Reinstall it anyway?")
             .with_default(false)
             .prompt()?
@@ -359,184 +285,342 @@ async fn install_flow(
                 browser: browser.name.clone(),
                 kind,
             };
-            save_entry(entry).await?;
+            save_entry(entry.clone()).await?;
             eprintln!("Reused existing installation.");
             eprintln!("Done.");
-            return Ok(());
+            return Ok(Some(entry));
         }
     }
+    Ok(None)
+}
 
-    if has_manifest && browser.policy_dir.is_some() {
-        // We prefer managed policy path when manifest and policy dir present
-        // Use start_url from manifest if available, otherwise fall back to base URL
-        let install_url = if let Some(ref m) = manifest {
-            if let Some(ref start_url) = m.start_url {
-                // Resolve start_url against the base URL
-                match Url::parse(&url) {
-                    Ok(base) => match base.join(start_url) {
-                        Ok(resolved) => {
-                            vprintln!("Using manifest start_url: {}", resolved);
-                            resolved.to_string()
-                        }
-                        Err(_) => {
-                            vprintln!("Failed to resolve start_url, using base URL");
-                            url.clone()
-                        }
-                    },
-                    Err(_) => url.clone(),
-                }
-            } else {
-                url.clone()
+/// Resolves the install URL from manifest start_url.
+fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
+    if let Some(m) = manifest && let Some(start_url) = &m.start_url
+        && let Ok(base) = Url::parse(url) {
+            if let Ok(resolved) = base.join(start_url) {
+                debug!("Using manifest start_url: {}", resolved);
+                return resolved.to_string();
             }
+            debug!("Failed to resolve start_url, using base URL");
+        }
+    url.to_string()
+}
+
+/// Prompts user about policy duplicates and returns true to proceed.
+async fn confirm_policy_duplicates(dups: &[(PathBuf, usize)]) -> Result<bool> {
+    eprintln!("Found existing policy entries for this URL in:");
+    for (p, count) in dups {
+        eprintln!(
+            " - {} ({} match{})",
+            p.display(),
+            count,
+            if *count == 1 { "" } else { "es" }
+        );
+    }
+    Ok(Confirm::new("Proceed with reinstall via managed policy?")
+        .with_default(true)
+        .prompt()?)
+}
+
+/// Checks for and handles policy duplicates.
+async fn check_and_handle_duplicates(
+    browser: &Browser,
+    install_url: &str,
+) -> Result<()> {
+    if let Some(dir) = &browser.policy_dir {
+        let dups = find_policy_duplicates(dir, install_url).await?;
+        if !dups.is_empty() && !confirm_policy_duplicates(&dups).await? {
+            return Err(eyre!("User cancelled managed install"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the managed app name from manifest or falls back to provided name.
+fn resolve_managed_name(app_name: &str, manifest: Option<&ManifestInfo>) -> String {
+    let managed_name = manifest
+        .and_then(|m| m.name.clone().or(m.short_name.clone()))
+        .unwrap_or_else(|| app_name.to_string());
+
+    if managed_name != app_name {
+        eprintln!(
+            "Managed install uses manifest name '{}'; overriding provided name '{}'.",
+            managed_name, app_name
+        );
+    }
+    managed_name
+}
+
+/// Performs managed policy installation.
+async fn perform_managed_install(
+    browser: &Browser,
+    app_name: &str,
+    install_url: &str,
+    manifest: Option<&ManifestInfo>,
+    timeout_secs: u64,
+) -> Result<AppEntry> {
+    eprintln!("Valid manifest found. Installing via managed policy (WebAppInstallForceList).");
+    debug!("Proceeding with managed install and waiting up to {}s", timeout_secs);
+
+    check_and_handle_duplicates(browser, install_url).await?;
+
+    let child = managed_install(
+        browser,
+        app_name,
+        install_url,
+        manifest.and_then(|m| m.app_id.as_deref()),
+    )
+    .await?;
+
+    let managed_name = resolve_managed_name(app_name, manifest);
+
+    let entry = finalize_after_install(FinalizeContext {
+        browser,
+        app_name: &managed_name,
+        url: install_url,
+        kind: AppKind::ManagedPwa,
+        user_desktop: None,
+        timeout: Duration::from_secs(timeout_secs),
+        browser_child: Some(child),
+        expected_app_id: manifest.and_then(|m| m.app_id.as_deref()),
+    })
+    .await?;
+
+    save_entry(entry.clone()).await?;
+    Ok(entry)
+}
+
+/// Handles elevation request for managed install.
+async fn handle_managed_elevation(
+    browser: &Browser,
+    url: &str,
+    app_name: &str,
+    timeout_secs: u64,
+    html: &str,
+    client: &Client,
+) -> Result<()> {
+    let Some(dir) = browser.policy_dir.as_ref() else {
+        return Err(eyre!("No policy directory configured"));
+    };
+
+    eprintln!("Managed install requires root write access to {}", dir.display());
+    debug!("Policy dir not writable: {}", dir.display());
+
+    let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
+        .with_default(true)
+        .prompt()?;
+
+    if consent {
+        reexec_as_root(url, app_name, timeout_secs).await?;
+        return Ok(());
+    }
+
+    // Offer fallback
+    let choice = Select::new(
+        "Managed install not possible without root. What would you like to do?",
+        vec![
+            "Install per-user app window instead (recommended)",
+            "Exit without installing",
+        ],
+    )
+    .prompt()?;
+
+    if choice.starts_with("Install per-user") {
+        eprintln!("Falling back to per-user --app desktop entry (no root required).");
+        debug!("Creating per-user desktop entry");
+        let entry = create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
+        save_entry(entry).await?;
+    } else {
+        return Err(eyre!(
+            "Managed install requested but root access not granted; user chose to exit."
+        ));
+    }
+
+    Ok(())
+}
+
+/// Performs fallback --app installation.
+async fn perform_fallback_install(
+    browser: &Browser,
+    client: &Client,
+    app_name: &str,
+    url: &str,
+    html: &str,
+    has_manifest: bool,
+) -> Result<AppEntry> {
+    if has_manifest {
+        eprintln!("Manifest found, but cannot write managed policy (no root or no policy dir). Falling back to per-user --app desktop entry.");
+    } else {
+        eprintln!("No manifest found. Creating per-user --app desktop entry.");
+    }
+    debug!("Creating per-user desktop entry");
+
+    let entry = create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
+    save_entry(entry.clone()).await?;
+    Ok(entry)
+}
+
+/// Context for installation execution.
+struct InstallContext<'a> {
+    browser: &'a Browser,
+    client: &'a Client,
+    app_name: &'a str,
+    url: &'a str,
+    html: &'a str,
+    manifest: Option<&'a ManifestInfo>,
+    has_manifest: bool,
+    timeout_secs: u64,
+}
+
+/// Executes the appropriate installation method based on manifest and permissions.
+async fn execute_installation(ctx: InstallContext<'_>) -> Result<()> {
+    if ctx.has_manifest && ctx.browser.policy_dir.is_some() {
+        let install_url = resolve_install_url(ctx.url, ctx.manifest);
+
+        if can_write_policy(ctx.browser).await {
+            perform_managed_install(ctx.browser, ctx.app_name, &install_url, ctx.manifest, ctx.timeout_secs).await?;
         } else {
-            url.clone()
-        };
-
-        if can_write_policy(&browser).await {
-            eprintln!(
-                "Valid manifest found. Installing via managed policy (WebAppInstallForceList)."
-            );
-            vprintln!(
-                "Proceeding with managed install and waiting up to {}s",
-                timeout_secs
-            );
-            // Check duplicates in the managed policies directory before writing
-            if let Some(dir) = &browser.policy_dir {
-                let dups = find_policy_duplicates(dir, &install_url).await?;
-                if !dups.is_empty() {
-                    eprintln!("Found existing policy entries for this URL in:");
-                    for (p, count) in &dups {
-                        eprintln!(
-                            " - {} ({} match{})",
-                            p.display(),
-                            count,
-                            if *count == 1 { "" } else { "es" }
-                        );
-                    }
-                    if !Confirm::new("Proceed with reinstall via managed policy?")
-                        .with_default(true)
-                        .prompt()?
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-            let child = managed_install(
-                &browser,
-                &app_name,
-                &install_url,
-                manifest.as_ref().and_then(|m| m.app_id.as_deref()),
-            )
-            .await?;
-            // Use manifest-provided name to match created desktop file, if available
-            let managed_name = manifest
-                .as_ref()
-                .and_then(|m| m.name.clone().or(m.short_name.clone()))
-                .unwrap_or_else(|| app_name.clone());
-            if managed_name != app_name {
-                eprintln!(
-                    "Managed install uses manifest name '{}'; overriding provided name '{}'.",
-                    managed_name, app_name
-                );
-            }
-            let entry = finalize_after_install(
-                &browser,
-                &managed_name,
-                &install_url,
-                AppKind::ManagedPwa,
-                None,
-                Duration::from_secs(timeout_secs),
-                Some(child),
-                manifest.as_ref().and_then(|m| m.app_id.as_deref()),
-            )
-            .await?;
-            save_entry(entry).await?;
-        } else {
-            // Verify that we truly cannot write the policy dir and ask for elevation
-            let Some(dir) = browser.policy_dir.as_ref() else {
-                unreachable!(
-                    "policy_dir should be Some when has_manifest && policy_dir.is_some() was true"
-                );
-            };
-            eprintln!(
-                "Managed install requires root write access to {}",
-                dir.display()
-            );
-            vprintln!("Policy dir not writable: {}", dir.display());
-            let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
-                .with_default(true)
-                .prompt()?;
-            if consent {
-                // Re-exec self with sudo/pkexec, passing computed name and timeout
-                reexec_as_root(&url, &app_name, timeout_secs).await?;
-                return Ok(());
-            } else {
-                // Offer a fallback to per-user --app installation or exit
-                let choice = Select::new(
-                    "Managed install not possible without root. What would you like to do?",
-                    vec![
-                        "Install per-user app window instead (recommended)",
-                        "Exit without installing",
-                    ],
-                )
-                .prompt()?;
-
-                if choice.starts_with("Install per-user") {
-                    eprintln!("Falling back to per-user --app desktop entry (no root required).");
-                    vprintln!("Creating per-user desktop entry");
-                    let entry = create_user_desktop_app_with_cached_html(
-                        &browser, &client, &app_name, &url, &html,
-                    )
-                    .await?;
-                    save_entry(entry).await?;
-                } else {
-                    return Err(eyre!(
-                        "Managed install requested but root access not granted; user chose to exit."
-                    ));
-                }
-            }
+            handle_managed_elevation(ctx.browser, ctx.url, ctx.app_name, ctx.timeout_secs, ctx.html, ctx.client).await?;
         }
     } else {
-        if has_manifest {
-            eprintln!(
-                "Manifest found, but cannot write managed policy (no root or no policy dir). Falling back to per-user --app desktop entry."
-            );
-        } else {
-            eprintln!("No manifest found. Creating per-user --app desktop entry.");
-        }
-        vprintln!("Creating per-user desktop entry");
-        let entry =
-            create_user_desktop_app_with_cached_html(&browser, &client, &app_name, &url, &html)
-                .await?;
-        save_entry(entry).await?;
+        perform_fallback_install(ctx.browser, ctx.client, ctx.app_name, ctx.url, ctx.html, ctx.has_manifest).await?;
     }
+    Ok(())
+}
+
+/// Handles manual manifest flow when auto-discovery fails.
+async fn handle_manual_flow(
+    client: &Client,
+    browser: &Browser,
+    url: &str,
+    name_opt: Option<String>,
+    manifest: &mut Option<ManifestInfo>,
+    has_manifest: &mut bool,
+    app_name_override: &mut Option<String>,
+) -> Result<bool> {
+    if *has_manifest || !url.is_empty() {
+        return Ok(false);
+    }
+
+    match handle_manual_manifest_input(client, browser, url, name_opt).await? {
+        Some((m, name_override)) => {
+            *manifest = Some(m);
+            *has_manifest = true;
+            *app_name_override = name_override;
+            Ok(false)
+        }
+        None => {
+            if manifest.is_none() && url.is_empty() {
+                eprintln!("Skipping manifest. Will create desktop shortcut with provided information...");
+            }
+            Ok(true)
+        }
+    }
+}
+
+async fn install_flow(
+    url_opt: Option<String>,
+    timeout_secs: u64,
+    name_opt: Option<String>,
+) -> Result<()> {
+    // Phase 1-3: Setup
+    let (_url_input, url) = collect_install_inputs(url_opt).await?;
+    let browser = detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
+    eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
+    
+    let ua = make_user_agent(&browser);
+    let client = http_client(&ua);
+    let html = fetch_install_html(&client, &url).await;
+
+    // Phase 4-5: Manifest handling
+    let (mut manifest, mut has_manifest) = discover_manifest(&client, &url, &html).await;
+    let mut app_name_override: Option<String> = None;
+
+    if handle_manual_flow(&client, &browser, &url, name_opt.clone(), &mut manifest, &mut has_manifest, &mut app_name_override).await? {
+        // Flow completed during manual handling
+        return Ok(());
+    }
+
+    // Phase 6-8: App name resolution and validation
+    let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt)?;
+
+    if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
+        create_simple_app_entry(&browser, &client, &app_name, &url).await?;
+        return Ok(());
+    }
+
+    if check_existing_installation(&app_name, &url, &browser).await?.is_some() {
+        return Ok(());
+    }
+
+    // Phase 9: Installation
+    execute_installation(InstallContext {
+        browser: &browser,
+        client: &client,
+        app_name: &app_name,
+        url: &url,
+        html: &html,
+        manifest: manifest.as_ref(),
+        has_manifest,
+        timeout_secs,
+    }).await?;
 
     eprintln!("Done.");
     Ok(())
 }
 
-async fn launch_flow(name_opt: Option<String>) -> Result<()> {
+/// Fetches HTML for install, with error handling.
+async fn fetch_install_html(client: &Client, url: &str) -> String {
+    match fetch_page_html(client, url).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("\n⚠️  Warning: Could not automatically fetch page content.");
+            eprintln!("   This may be due to authentication requirements or bot protection.");
+            debug!("   Error details: {}", e);
+            String::new()
+        }
+    }
+}
+
+/// Loads the registry from disk.
+async fn load_registry() -> Result<Registry> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         return Err(eyre!("No registry at {}", reg_path.display()));
     }
     let data = fs::read_to_string(&reg_path).await?;
-    let reg: Registry = serde_json::from_str(&data)?;
+    Ok(serde_json::from_str(&data)?)
+}
 
-    let name = match name_opt {
-        Some(n) => n,
+/// Resolves which app to launch, prompting user if needed.
+fn resolve_app_to_launch(name_opt: Option<String>, reg: &Registry) -> Result<String> {
+    match name_opt {
+        Some(n) => Ok(n),
         None => {
             if reg.apps.is_empty() {
                 return Err(eyre!("No apps installed."));
             }
-            let options = reg
-                .apps
-                .values()
-                .map(|a| a.name.clone())
-                .collect::<Vec<_>>();
-            Select::new("Select app to launch:", options).prompt()?
+            let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+            Ok(Select::new("Select app to launch:", options).prompt()?)
         }
-    };
+    }
+}
+
+/// Builds launch command parts from exec string.
+fn build_launch_command(exec: &str) -> Result<(String, Vec<String>)> {
+    let parts = shlex_split(exec)?;
+    let exe = parts
+        .first()
+        .ok_or_else(|| eyre!("Malformed exec command"))?
+        .to_string();
+    let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
+    Ok((exe, args))
+}
+
+async fn launch_flow(name_opt: Option<String>) -> Result<()> {
+    let reg = load_registry().await?;
+    let name = resolve_app_to_launch(name_opt, &reg)?;
 
     let key = name.to_lowercase();
     let Some(app) = reg.apps.get(&key) else {
@@ -544,15 +628,11 @@ async fn launch_flow(name_opt: Option<String>) -> Result<()> {
     };
 
     eprintln!("Launching {}", app.name);
-    vprintln!("Exec command: {}", app.exec);
-    let parts = shlex_split(&app.exec)?;
-    let exe = parts
-        .first()
-        .ok_or_else(|| eyre!("Malformed exec command"))?
-        .to_string();
-    let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
+    debug!("Exec command: {}", app.exec);
 
+    let (exe, args) = build_launch_command(&app.exec)?;
     let status = Command::new(exe).args(args).spawn()?.wait().await?;
+
     if !status.success() {
         return Err(eyre!("Launch failed with status {}", status));
     }
@@ -581,216 +661,84 @@ async fn list_flow() -> Result<()> {
     Ok(())
 }
 
+/// Resolves which app to remove, prompting user if needed.
+fn resolve_app_to_remove(name_opt: Option<String>, reg: &Registry) -> Result<String> {
+    match name_opt {
+        Some(n) => Ok(n),
+        None => {
+            if reg.apps.is_empty() {
+                return Err(eyre!("No apps installed."));
+            }
+            let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+            Ok(Select::new("Select app to remove:", options).prompt()?)
+        }
+    }
+}
+
+/// Reports the result of policy URL removal.
+fn report_policy_removal(changed: usize, dir: &Path) {
+    if changed > 0 {
+        eprintln!(
+            "Removed policy entry for URL ({} file{} updated)",
+            changed,
+            if changed == 1 { "" } else { "s" }
+        );
+    } else {
+        debug!("No matching policy entries found to remove in {}", dir.display());
+    }
+}
+
+/// Attempts to remove policy URL for a managed PWA.
+async fn remove_managed_policy(entry: &AppEntry) {
+    if !matches!(entry.kind, AppKind::ManagedPwa) {
+        return;
+    }
+
+    let Some(dir) = policy_dir_for_browser_name(&entry.browser) else {
+        debug!("No known policy dir for browser: {}", entry.browser);
+        return;
+    };
+
+    match remove_policy_url(&dir, &entry.url).await {
+        Ok(changed) => report_policy_removal(changed, &dir),
+        Err(e) => eprintln!("Warning: failed to update managed policy: {}", e),
+    }
+}
+
 async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         return Err(eyre!("Registry not found"));
     }
-    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path).await?)?;
 
-    let name = match name_opt {
-        Some(n) => n,
-        None => {
-            if reg.apps.is_empty() {
-                return Err(eyre!("No apps installed."));
-            }
-            let options = reg
-                .apps
-                .values()
-                .map(|a| a.name.clone())
-                .collect::<Vec<_>>();
-            Select::new("Select app to remove:", options).prompt()?
-        }
-    };
+    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path).await?)?;
+    let name = resolve_app_to_remove(name_opt, &reg)?;
 
     let key = name.to_lowercase();
     let Some(entry) = reg.apps.remove(&key) else {
         return Err(eyre!("App not found"));
     };
 
+    // Remove managed policy if applicable (before consuming desktop_file)
+    remove_managed_policy(&entry).await;
+
+    // Remove desktop file
     if let Some(df) = entry.desktop_file {
-        vprintln!("Removing desktop file: {}", df.display());
-        let _ = fs::remove_file(df).await?;
+        debug!("Removing desktop file: {}", df.display());
+        let _ = fs::remove_file(df).await;
     }
-    // If this was a managed PWA, also remove the URL from managed policy
-    if matches!(entry.kind, AppKind::ManagedPwa) {
-        if let Some(dir) = policy_dir_for_browser_name(&entry.browser) {
-            match remove_policy_url(&dir, &entry.url).await {
-                Ok(changed) => {
-                    if changed > 0 {
-                        eprintln!(
-                            "Removed policy entry for URL ({} file{} updated)",
-                            changed,
-                            if changed == 1 { "" } else { "s" }
-                        );
-                    } else {
-                        vprintln!(
-                            "No matching policy entries found to remove in {}",
-                            dir.display()
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Warning: failed to update managed policy: {}", e);
-                }
-            }
-        } else {
-            vprintln!("No known policy dir for browser: {}", entry.browser);
-        }
-    }
+
+    // Save updated registry
     fs::write(&reg_path, serde_json::to_vec_pretty(&reg)?).await?;
     println!("Removed {}", entry.name);
     Ok(())
 }
 
-fn normalize_url(input: &str) -> Result<String> {
-    if input.starts_with("http://") || input.starts_with("https://") {
-        Ok(input.to_string())
-    } else {
-        Ok(format!("https://{}", input))
-    }
-}
+/// Parses manifest JSON into ManifestInfo.
+fn parse_manifest_json(json: &str) -> Result<ManifestInfo> {
+    let v: serde_json::Value = serde_json::from_str(json).wrap_err("parse manifest json")?;
 
-fn http_client(ua: &str) -> Client {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        USER_AGENT,
-        HeaderValue::from_str(ua).unwrap_or_else(|_| HeaderValue::from_static(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
-        )),
-    );
-    Client::builder()
-        .cookie_store(true)
-        .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .expect("client")
-}
-
-fn make_user_agent(browser: &Browser) -> String {
-    // Try to extract version from '<name> <version>' output
-    let output = std::process::Command::new(&browser.exe)
-        .arg("--version")
-        .output()
-        .ok();
-    let ver = output
-        .as_ref()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).to_string())
-            } else {
-                None
-            }
-        })
-        .and_then(|s| {
-            s.split_whitespace()
-                .find(|t| {
-                    t.chars()
-                        .next()
-                        .map(|c| c.is_ascii_digit())
-                        .unwrap_or(false)
-                })
-                .map(|t| t.to_string())
-        })
-        .unwrap_or_else(|| "121.0.0.0".to_string());
-    // Build a Chromium UA
-    format!(
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
-        ver
-    )
-}
-
-async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
-    // Accept-Language from environment
-    let al = std::env::var("LC_ALL")
-        .ok()
-        .or_else(|| std::env::var("LANG").ok())
-        .and_then(|l| {
-            let lang = l.split('.').next().unwrap_or("");
-            if lang.is_empty() {
-                None
-            } else {
-                let parts: Vec<_> = lang.split('_').collect();
-                let tag = if parts.len() == 2 {
-                    format!("{}-{}", parts[0], parts[1])
-                } else {
-                    parts[0].to_string()
-                };
-                Some(format!("{},en;q=0.9", tag))
-            }
-        })
-        .unwrap_or_else(|| "en-US,en;q=0.9".to_string());
-
-    // Build request with more browser-like headers
-    let req = client
-        .get(url)
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        )
-        .header("Upgrade-Insecure-Requests", "1")
-        .header("Accept-Language", al)
-        .header("Referer", url);
-
-    let resp = req.send().await.wrap_err("GET page")?;
-    let status = resp.status();
-    if !status.is_success() {
-        if TRACE_FETCH.load(Ordering::Relaxed) {
-            // Attempt to read body for debugging
-            let body = resp.text().await.unwrap_or_default();
-            let preview = if body.len() > 2048 {
-                format!("{}…", &body[..2048])
-            } else {
-                body
-            };
-            eprintln!("[trace-fetch] Status: {}", status);
-            eprintln!("[trace-fetch] Body preview:\n{}", preview);
-        }
-        return Err(eyre!("HTTP status: {}", status));
-    }
-    let text = resp.text().await.wrap_err("read body")?;
-    Ok(text)
-}
-
-#[derive(Debug, Clone, Default)]
-struct ManifestInfo {
-    name: Option<String>,
-    short_name: Option<String>,
-    start_url: Option<String>,
-    app_id: Option<String>,
-}
-
-async fn discover_manifest_from_html(
-    client: &Client,
-    page_url: &str,
-    html: &str,
-) -> Result<ManifestInfo> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse(r#"link[rel="manifest"]"#).unwrap();
-    let Some(link) = doc.select(&sel).next() else {
-        return Err(eyre!("No <link rel=\"manifest\">"));
-    };
-    let href = link
-        .value()
-        .attr("href")
-        .ok_or_else(|| eyre!("manifest link missing href"))?;
-    let base = Url::parse(page_url)?;
-    let manifest_url = base.join(href)?;
-    let text = client
-        .get(manifest_url.as_str())
-        .send()
-        .await
-        .wrap_err("GET manifest")?
-        .error_for_status()
-        .wrap_err("manifest HTTP status")?
-        .text()
-        .await
-        .wrap_err("manifest read")?;
-    let v: serde_json::Value = serde_json::from_str(&text).wrap_err("parse manifest json")?;
-    let name = v
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+    let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
     let short_name = v
         .get("short_name")
         .and_then(|x| x.as_str())
@@ -811,6 +759,46 @@ async fn discover_manifest_from_html(
         start_url,
         app_id,
     })
+}
+
+/// Extracts manifest URL from HTML document.
+fn extract_manifest_url(html: &str, page_url: &str) -> Result<String> {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse(r#"link[rel="manifest"]"#).unwrap();
+
+    let link = doc
+        .select(&sel)
+        .next()
+        .ok_or_else(|| eyre!("No <link rel=\"manifest\">"))?;
+
+    let href = link
+        .value()
+        .attr("href")
+        .ok_or_else(|| eyre!("manifest link missing href"))?;
+
+    let base = Url::parse(page_url)?;
+    Ok(base.join(href)?.to_string())
+}
+
+async fn discover_manifest_from_html(
+    client: &Client,
+    page_url: &str,
+    html: &str,
+) -> Result<ManifestInfo> {
+    let manifest_url = extract_manifest_url(html, page_url)?;
+
+    let text = client
+        .get(&manifest_url)
+        .send()
+        .await
+        .wrap_err("GET manifest")?
+        .error_for_status()
+        .wrap_err("manifest HTTP status")?
+        .text()
+        .await
+        .wrap_err("manifest read")?;
+
+    parse_manifest_json(&text)
 }
 
 // Attempt to fetch /manifest.json directly at site root
@@ -883,20 +871,8 @@ async fn try_fetch_manifest_directly(client: &Client, manifest_url: &str) -> Res
     })
 }
 
-fn guess_title_from_html(html: &str) -> Option<String> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse("title").ok()?;
-    let title = doc
-        .select(&sel)
-        .next()?
-        .text()
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if title.is_empty() { None } else { Some(title) }
-}
-
-fn detect_browser() -> Result<Option<Browser>> {
+/// Gets the default browser from xdg-settings.
+fn get_xdg_default_browser() -> Option<String> {
     let default = std::process::Command::new("xdg-settings")
         .arg("get")
         .arg("default-web-browser")
@@ -909,11 +885,17 @@ fn detect_browser() -> Result<Option<Browser>> {
                 None
             }
         });
+    
     if let Some(ref d) = default {
-        vprintln!("xdg default browser: {}", d);
+        debug!("xdg default browser: {}", d);
     }
+    
+    default
+}
 
-    let mut candidates = vec![
+/// Creates browser candidates list.
+fn create_browser_candidates() -> Vec<Browser> {
+    vec![
         Browser {
             name: "Google Chrome".into(),
             exe: which::which("google-chrome")
@@ -995,36 +977,35 @@ fn detect_browser() -> Result<Option<Browser>> {
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/yandex-browser")),
             policy_dir: Some(PathBuf::from("/etc/yandex-browser/policies/managed")),
         },
-    ];
+    ]
+}
 
-    candidates.retain(|b| b.exe.exists());
-
-    if candidates.is_empty() {
-        return Ok(None);
+/// Selects browser based on xdg default preference.
+fn select_by_xdg_default(candidates: &[Browser], default: &str) -> Option<Browser> {
+    let def_l = default.to_lowercase();
+    
+    if def_l.contains("chrome") {
+        return candidates.iter().find(|b| b.name.contains("Chrome")).cloned();
     }
-
-    if let Some(def) = default {
-        let def_l = def.to_lowercase();
-        if def_l.contains("chrome") {
-            if let Some(b) = candidates.iter().find(|b| b.name.contains("Chrome")) {
-                return Ok(Some(b.clone()));
-            }
-        } else if def_l.contains("chromium")
-            && let Some(b) = candidates.iter().find(|b| b.name.contains("Chromium"))
-        {
-            return Ok(Some(b.clone()));
-        } else if def_l.contains("brave")
-            && let Some(b) = candidates.iter().find(|b| b.name.contains("Brave"))
-        {
-            return Ok(Some(b.clone()));
-        } else if def_l.contains("vivaldi")
-            && let Some(b) = candidates.iter().find(|b| b.name.contains("Vivaldi"))
-        {
-            return Ok(Some(b.clone()));
-        }
+    
+    if def_l.contains("chromium") {
+        return candidates.iter().find(|b| b.name.contains("Chromium")).cloned();
     }
+    
+    if def_l.contains("brave") {
+        return candidates.iter().find(|b| b.name.contains("Brave")).cloned();
+    }
+    
+    if def_l.contains("vivaldi") {
+        return candidates.iter().find(|b| b.name.contains("Vivaldi")).cloned();
+    }
+    
+    None
+}
 
-    for pref in [
+/// Selects browser by preference order.
+fn select_by_preference(candidates: &[Browser]) -> Option<Browser> {
+    let preferences = [
         "Chromium",
         "Chromium (browser)",
         "Google Chrome",
@@ -1036,20 +1017,35 @@ fn detect_browser() -> Result<Option<Browser>> {
         "Microsoft Edge",
         "Microsoft Edge (msedge)",
         "Opera",
-        "Opera (stable)",
-        "Iridium",
-        "Yandex Browser",
-    ] {
+    ];
+    
+    for pref in preferences {
         if let Some(b) = candidates.iter().find(|b| b.name == pref) {
-            return Ok(Some(b.clone()));
+            return Some(b.clone());
         }
     }
+    
+    candidates.first().cloned()
+}
 
-    let chosen = candidates.first().cloned();
-    if let Some(ref c) = chosen {
-        vprintln!("Chose browser: {} ({})", c.name, c.exe.display());
+fn detect_browser() -> Result<Option<Browser>> {
+    let default = get_xdg_default_browser();
+    let mut candidates = create_browser_candidates();
+
+    candidates.retain(|b| b.exe.exists());
+
+    if candidates.is_empty() {
+        return Ok(None);
     }
-    Ok(chosen)
+
+    // Try to match xdg default browser
+    if let Some(def) = default
+        && let Some(browser) = select_by_xdg_default(&candidates, &def) {
+            return Ok(Some(browser));
+        }
+
+    // Fall back to preference order
+    Ok(select_by_preference(&candidates))
 }
 
 async fn can_write_policy(browser: &Browser) -> bool {
@@ -1057,7 +1053,7 @@ async fn can_write_policy(browser: &Browser) -> bool {
         // Try to create the directory if it doesn't exist; if this fails with
         // permission denied, we know elevation is required.
         if fs::create_dir_all(dir).await.is_err() {
-            vprintln!("create_dir_all failed for policy dir: {}", dir.display());
+            debug!("create_dir_all failed for policy dir: {}", dir.display());
             return false;
         }
         // Try to write a temp file to verify actual write permission
@@ -1065,11 +1061,11 @@ async fn can_write_policy(browser: &Browser) -> bool {
         match fs::write(&test_path, b"{}").await {
             Ok(_) => {
                 let _ = fs::remove_file(&test_path).await;
-                vprintln!("Policy dir writable: {}", dir.display());
+                debug!("Policy dir writable: {}", dir.display());
                 true
             }
             Err(e) => {
-                vprintln!("Policy dir not writable ({}): {}", dir.display(), e);
+                debug!("Policy dir not writable ({}): {}", dir.display(), e);
                 false
             }
         }
@@ -1097,15 +1093,15 @@ async fn managed_install(
     } else {
         None
     };
-    let merged = upsert_force_list_policy(existing_text.as_deref(), url, app_id)?;
+    let merged: String = upsert_force_list_policy(existing_text.as_deref(), url, app_id)?;
     fs::write(&policy_file, merged.as_bytes())
         .await
         .wrap_err("write policy file")?;
     eprintln!("Updated policy: {}", policy_file.display());
-    vprintln!("Policy JSON: {}", merged);
+    debug!("Policy JSON: {}", merged);
 
     // Start browser to apply policy and trigger install
-    vprintln!(
+    debug!(
         "Spawning browser to apply policy: {}",
         browser.exe.display()
     );
@@ -1121,89 +1117,18 @@ async fn managed_install(
     Ok(child)
 }
 
-// Pure function: merge the given URL into WebAppInstallForceList policy text
-fn upsert_force_list_policy(
-    existing_json: Option<&str>,
-    url: &str,
-    app_id: Option<&str>,
-) -> Result<String> {
-    assert!(!url.trim().is_empty(), "policy url must be non-empty");
-    let mut root: serde_json::Value = if let Some(txt) = existing_json {
-        serde_json::from_str(txt).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-    // Ensure array exists
-    if !root
-        .get("WebAppInstallForceList")
-        .map(|v| v.is_array())
-        .unwrap_or(false)
-    {
-        root["WebAppInstallForceList"] = serde_json::json!([]);
-    }
-    let arr = root["WebAppInstallForceList"]
-        .as_array_mut()
-        .expect("array");
-    // Check for existing URL
-    let mut found = false;
-    for item in arr.iter_mut() {
-        if let Some(u) = item.get("url").and_then(|x| x.as_str())
-            && u == url
-        {
-            // Ensure default_launch_container is window
-            if item.get("default_launch_container").is_none() {
-                item["default_launch_container"] = serde_json::json!("window");
-            }
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        let mut entry = serde_json::json!({
-            "url": url,
-            "default_launch_container": "window"
-        });
-        // Include app_id if provided from manifest
-        if let Some(id) = app_id {
-            entry["app_id"] = serde_json::json!(id);
-        }
-        arr.push(entry);
-    }
-    Ok(serde_json::to_string_pretty(&root)?)
-}
-
-async fn finalize_after_install(
-    browser: &Browser,
+/// Polls for desktop files until timeout or match found.
+async fn poll_for_desktop_file(
+    app_dirs: &[PathBuf],
     app_name: &str,
     url: &str,
-    kind: AppKind,
-    user_desktop: Option<PathBuf>,
-    timeout: Duration,
-    mut browser_child: Option<Child>,
     expected_app_id: Option<&str>,
-) -> Result<AppEntry> {
-    // Collect candidate desktop entries across all known application dirs
-    let app_dirs = application_dirs();
-
-    // Capture start time to prefer new/updated entries
-    let start_time = SystemTime::now();
+    timeout: Duration,
+    start_time: SystemTime,
+) -> Option<PathBuf> {
+    use indicatif::{ProgressBar, ProgressStyle};
 
     let deadline = Instant::now() + timeout;
-    // Real-world desktop entry names look like:
-    // chrome-<appId>-Profile_*.desktop or chromium-... etc.
-    // NOTE: raw strings need only a single backslash to escape '.' in regex (unused now)
-    let _re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\.desktop$")?;
-
-    vprintln!(
-        "Scanning application dirs: {}",
-        app_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-
-    let mut found: Option<PathBuf> = None;
     let pb = ProgressBar::new_spinner();
     let style = ProgressStyle::with_template("{spinner} {msg}")
         .unwrap()
@@ -1211,136 +1136,188 @@ async fn finalize_after_install(
     pb.set_style(style);
     pb.set_message("Waiting for desktop entry in application dirs".to_string());
     pb.enable_steady_tick(Duration::from_millis(120));
+
     while Instant::now() < deadline {
         pb.tick();
-        // Build candidate list and use pure selector
-        let mut cands: Vec<DesktopCandidate> = vec![];
-        for desktop_dir in &app_dirs {
-            if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
-                while let Ok(Some(e)) = entries.next_entry().await {
-                    let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                        && let (Ok(txt), Ok(meta)) =
-                            (fs::read_to_string(&p).await, fs::metadata(&p).await)
-                        && let Ok(mt) = meta.modified()
-                    {
-                        cands.push(DesktopCandidate {
-                            path: p,
-                            text: txt,
-                            modified: mt,
-                        });
-                    }
-                }
-            }
+
+        if let Some(found) = try_select_desktop(app_dirs, app_name, url, expected_app_id, start_time, &pb).await {
+            pb.finish_and_clear();
+            return Some(found);
         }
-        // Find all matches first
-        let mut matches: Vec<&DesktopCandidate> = cands
-            .iter()
-            .filter(|c| {
-                let (_, _, _, _, ok) =
-                    desktop_file_matches(&c.text, app_name, url, expected_app_id);
-                ok
-            })
-            .collect();
-        // Prefer newly modified
-        let mut newer: Vec<&DesktopCandidate> = matches
-            .iter()
-            .copied()
-            .filter(|c| c.modified >= start_time)
-            .collect();
-        let set = if !newer.is_empty() {
-            &mut newer
-        } else {
-            &mut matches
-        };
-        if !set.is_empty() {
-            // Find latest time among candidates
-            set.sort_by_key(|c| c.modified);
-            let latest = set.last().unwrap().modified;
-            let latest_group: Vec<&DesktopCandidate> = set
-                .iter()
-                .copied()
-                .filter(|c| c.modified == latest)
-                .collect();
-            if latest_group.len() == 1 {
-                let sel = latest_group[0];
-                vprintln!("Selected desktop: {}", sel.path.display());
-                found = Some(sel.path.clone());
-                break;
-            } else {
-                // Disambiguate by prompting user
-                pb.finish_and_clear();
-                if let Some(choice) = prompt_choose_desktop(&latest_group) {
-                    vprintln!("User selected desktop: {}", choice.display());
-                    found = Some(choice);
-                    break;
-                }
-            }
-        }
+
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    pb.finish_and_clear();
 
-    // Best-effort shutdown of the browser we spawned
-    if let Some(mut child) = browser_child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    pb.finish_and_clear();
+    None
+}
+
+/// Attempts a single scan and selection of desktop file.
+async fn try_select_desktop(
+    app_dirs: &[PathBuf],
+    app_name: &str,
+    url: &str,
+    expected_app_id: Option<&str>,
+    start_time: SystemTime,
+    pb: &indicatif::ProgressBar,
+) -> Option<PathBuf> {
+    let cands = collect_desktop_candidates(app_dirs).await;
+    let matches: Vec<&DesktopCandidate> = cands
+        .iter()
+        .filter(|c| {
+            let (_, _, _, _, ok) = desktop_file_matches(&c.text, app_name, url, expected_app_id);
+            ok
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return None;
     }
 
-    // If not found during the loop, final fallback: pick newest matching candidate
-    if found.is_none() {
-        let mut paths = vec![];
-        for desktop_dir in &app_dirs {
-            if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
-                while let Ok(Some(e)) = entries.next_entry().await {
-                    let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                        && let Ok(txt) = fs::read_to_string(&p).await
-                    {
-                        let (_, _, _, _, ok) =
-                            desktop_file_matches(&txt, app_name, url, expected_app_id);
-                        if ok {
-                            paths.push(p);
-                        }
+    let newer: Vec<&DesktopCandidate> = matches.iter().copied().filter(|c| c.modified >= start_time).collect();
+    let candidates = if newer.is_empty() { matches } else { newer };
+
+    select_from_group(&candidates, pb)
+}
+
+/// Selects best candidate from a group, handling ties.
+fn select_from_group(candidates: &[&DesktopCandidate], pb: &indicatif::ProgressBar) -> Option<PathBuf> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut sorted: Vec<_> = candidates.to_vec();
+    sorted.sort_by_key(|c| c.modified);
+    let latest = sorted.last()?.modified;
+
+    let latest_group: Vec<_> = sorted.into_iter().filter(|c| c.modified == latest).collect();
+
+    if latest_group.len() == 1 {
+        let sel = latest_group[0];
+        debug!("Selected desktop: {}", sel.path.display());
+        return Some(sel.path.clone());
+    }
+
+    // Multiple candidates - prompt user
+    pb.finish_and_clear();
+    prompt_choose_desktop(&latest_group).inspect(|choice| {
+        debug!("User selected desktop: {}", choice.display());
+    })
+}
+
+/// Shuts down browser process gracefully.
+async fn shutdown_browser_process(mut child: Option<Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill().await;
+        let _ = c.wait().await;
+    }
+}
+
+/// Fallback search for desktop file after polling fails.
+async fn fallback_desktop_search(
+    app_dirs: &[PathBuf],
+    app_name: &str,
+    url: &str,
+    expected_app_id: Option<&str>,
+    start_time: SystemTime,
+) -> Option<PathBuf> {
+    let mut paths = vec![];
+
+    for dir in app_dirs {
+        if let Ok(mut entries) = fs::read_dir(dir).await {
+            while let Ok(Some(e)) = entries.next_entry().await {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                    continue;
+                }
+                if let Ok(txt) = fs::read_to_string(&p).await {
+                    let (_, _, _, _, ok) = desktop_file_matches(&txt, app_name, url, expected_app_id);
+                    if ok {
+                        paths.push(p);
                     }
                 }
             }
         }
-        if let Some(best) = pick_best_candidate(&paths, start_time).await {
-            vprintln!("Fallback picked candidate: {}", best.display());
-            found = Some(best);
-        }
     }
 
-    let (exec_cmd, desktop_file) = if let Some(p) = found {
-        let exec = extract_exec_from_desktop(&p).await?;
-        vprintln!("Extracted Exec from managed desktop: {}", exec);
-        (exec, Some(p))
-    } else if let Some(p) = user_desktop {
-        let exec = extract_exec_from_desktop(&p).await?;
-        vprintln!("Extracted Exec from user desktop: {}", exec);
-        (exec, Some(p))
+    pick_best_candidate(&paths, start_time).await.inspect(|best| {
+        debug!("Fallback picked candidate: {}", best.display());
+    })
+}
+
+/// Determines which desktop file to use.
+async fn resolve_desktop_file(
+    found: Option<PathBuf>,
+    user_desktop: Option<PathBuf>,
+) -> Result<(String, Option<PathBuf>), ()> {
+    match (found, user_desktop) {
+        (Some(p), _) => {
+            let exec = extract_exec_from_desktop(&p).await.map_err(|_| ())?;
+            debug!("Extracted Exec from managed desktop: {}", exec);
+            Ok((exec, Some(p)))
+        }
+        (None, Some(p)) => {
+            let exec = extract_exec_from_desktop(&p).await.map_err(|_| ())?;
+            debug!("Extracted Exec from user desktop: {}", exec);
+            Ok((exec, Some(p)))
+        }
+        (None, None) => Err(()),
+    }
+}
+
+/// Context for finalizing installation.
+struct FinalizeContext<'a> {
+    browser: &'a Browser,
+    app_name: &'a str,
+    url: &'a str,
+    kind: AppKind,
+    user_desktop: Option<PathBuf>,
+    timeout: Duration,
+    browser_child: Option<Child>,
+    expected_app_id: Option<&'a str>,
+}
+
+async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
+    let app_dirs = application_dirs();
+    let start_time = SystemTime::now();
+
+    debug!(
+        "Scanning application dirs: {}",
+        app_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
+
+    // Phase 1: Poll for desktop file
+    let found = poll_for_desktop_file(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, ctx.timeout, start_time).await;
+
+    // Phase 2: Shutdown browser
+    shutdown_browser_process(ctx.browser_child).await;
+
+    // Phase 3: Fallback search if needed
+    let found = if found.is_none() {
+        fallback_desktop_search(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, start_time).await
     } else {
-        return Err(eyre!(
-            "Failed to find installed desktop entry for '{}'",
-            app_name
-        ));
+        found
     };
 
-    // Patch the desktop file with the user's chosen name and additional metadata
-    if let Some(ref desktop_path) = desktop_file
-        && let Err(e) = patch_desktop_file(desktop_path, app_name).await
-    {
-        vprintln!("Warning: failed to patch desktop file: {}", e);
-    }
+    // Phase 4: Resolve desktop file and build entry
+    let (exec_cmd, desktop_file) = match resolve_desktop_file(found, ctx.user_desktop).await {
+        Ok(result) => result,
+        Err(_) => return Err(eyre!("Failed to find installed desktop entry for '{}'", ctx.app_name)),
+    };
+
+    // Phase 5: Patch desktop file
+    if let Some(ref path) = desktop_file
+        && let Err(e) = patch_desktop_file(path, ctx.app_name).await {
+            debug!("Warning: failed to patch desktop file: {}", e);
+        }
 
     Ok(AppEntry {
-        name: app_name.to_string(),
-        url: url.to_string(),
+        name: ctx.app_name.to_string(),
+        url: ctx.url.to_string(),
         exec: exec_cmd,
         desktop_file,
-        browser: browser.name.clone(),
-        kind,
+        browser: ctx.browser.name.clone(),
+        kind: ctx.kind,
     })
 }
 
@@ -1359,7 +1336,7 @@ async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
                 || current.starts_with("https://")
                 || current != user_name
             {
-                vprintln!(
+                debug!(
                     "[patch] Updating Name from '{}' to '{}'",
                     current,
                     user_name
@@ -1373,7 +1350,7 @@ async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
 
     if modified {
         fs::write(path, lines.join("\n")).await?;
-        vprintln!("[patch] Updated desktop file: {}", path.display());
+        debug!("[patch] Updated desktop file: {}", path.display());
     }
 
     Ok(())
@@ -1398,7 +1375,7 @@ async fn manual_install_flow(
     let start_time = SystemTime::now();
 
     // Spawn headful browser
-    vprintln!("Spawning browser: {}", browser.exe.display());
+    debug!("Spawning browser: {}", browser.exe.display());
     let mut child = TokioCommand::new(&browser.exe)
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -1443,7 +1420,7 @@ async fn manual_install_flow(
     let result = tokio::select! {
         // User pressed Enter
         _ = rx.recv() => {
-            vprintln!("User indicated installation complete");
+            debug!("User indicated installation complete");
             // Kill browser gracefully
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -1453,8 +1430,8 @@ async fn manual_install_flow(
         // Browser process exited
         status = child.wait() => {
             match status {
-                Ok(_) => vprintln!("Browser process exited"),
-                Err(e) => vprintln!("Browser process error: {}", e),
+                Ok(_) => debug!("Browser process exited"),
+                Err(e) => debug!("Browser process error: {}", e),
             }
             poll_handle.await.ok().flatten()
         }
@@ -1468,7 +1445,7 @@ async fn manual_install_flow(
 
         // Patch the desktop file with user's chosen name
         if let Err(e) = patch_desktop_file(&desktop_path, app_name).await {
-            vprintln!("Warning: failed to patch desktop file name: {}", e);
+            debug!("Warning: failed to patch desktop file name: {}", e);
         }
 
         let kind = infer_kind_from_exec(&exec);
@@ -1487,47 +1464,47 @@ async fn manual_install_flow(
 }
 
 /// Poll for new desktop files created after start_time
+/// Checks if a file is a valid PWA desktop candidate.
+async fn check_pwa_desktop_candidate(path: &Path, start_time: SystemTime) -> Option<(PathBuf, SystemTime)> {
+    // Check if it's a .desktop file with valid name
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if path.extension().and_then(|s| s.to_str()) != Some("desktop") || !is_pwa_desktop_filename(filename) {
+        return None;
+    }
+
+    // Check modification time
+    let meta = fs::metadata(path).await.ok()?;
+    let modified = meta.modified().ok()?;
+    if modified < start_time {
+        return None;
+    }
+
+    // Check if it has --app-id in Exec line
+    let content = fs::read_to_string(path).await.ok()?;
+    if !content.contains("--app-id=") {
+        return None;
+    }
+
+    Some((path.to_path_buf(), modified))
+}
+
 async fn find_new_desktop_file(start_time: SystemTime) -> Option<PathBuf> {
-    // Directories to check
     let base = BaseDirs::new()?;
     let home = base.home_dir();
 
-    let dirs_to_check = vec![
-        Some(home.join("Desktop")),
-        Some(home.join(".local/share/applications")),
-        Some(home.join("Desktop/shortcuts")),
+    let dirs_to_check = [
+        home.join("Desktop"),
+        home.join(".local/share/applications"),
+        home.join("Desktop/shortcuts"),
     ];
 
-    let mut candidates: Vec<(PathBuf, SystemTime)> = vec![];
+    let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
 
-    for dir in dirs_to_check.into_iter().flatten() {
-        if let Ok(mut entries) = fs::read_dir(&dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-
-                // Check if it's a .desktop file
-                if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
-                    continue;
-                }
-
-                // Check if filename matches Chrome/Chromium pattern
-                let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !is_pwa_desktop_filename(filename) {
-                    continue;
-                }
-
-                // Check modification time
-                if let Ok(meta) = fs::metadata(&path).await
-                    && let Ok(modified) = meta.modified()
-                    && modified >= start_time
-                {
-                    // Check if it has --app-id in Exec line
-                    if let Ok(content) = fs::read_to_string(&path).await
-                        && content.contains("--app-id=")
-                    {
-                        candidates.push((path, modified));
-                    }
-                }
+    for dir in dirs_to_check {
+        let Ok(mut entries) = fs::read_dir(&dir).await else { continue };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Some(candidate) = check_pwa_desktop_candidate(&entry.path(), start_time).await {
+                candidates.push(candidate);
             }
         }
     }
@@ -1537,23 +1514,6 @@ async fn find_new_desktop_file(start_time: SystemTime) -> Option<PathBuf> {
     candidates.reverse();
 
     candidates.into_iter().map(|(path, _)| path).next()
-}
-
-/// Check if filename looks like a Chrome/Chromium PWA desktop file
-fn is_pwa_desktop_filename(filename: &str) -> bool {
-    let prefixes = [
-        "chrome-",
-        "chromium-",
-        "brave-",
-        "vivaldi-",
-        "google-chrome-",
-    ];
-
-    prefixes.iter().any(|prefix| {
-        filename.starts_with(prefix)
-            && filename.contains("-Profile_")
-            && filename.ends_with(".desktop")
-    })
 }
 
 /// Prompt user for options when manual install doesn't find a desktop file
@@ -1617,14 +1577,6 @@ async fn extract_exec_from_desktop(path: &Path) -> Result<String> {
         }
     }
     Err(eyre!("No Exec= in {}", path.display()))
-}
-
-fn infer_kind_from_exec(exec: &str) -> AppKind {
-    if exec.contains("--app-id=") {
-        AppKind::ManagedPwa
-    } else {
-        AppKind::AppWindow
-    }
 }
 
 // Scan all application dirs for an existing matching desktop entry for this app.
@@ -1750,43 +1702,6 @@ async fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
     Ok(changed)
 }
 
-async fn save_entry(entry: AppEntry) -> Result<()> {
-    let mut reg = load_registry().await?;
-    reg.apps.insert(entry.name.to_lowercase(), entry.clone());
-    let path = registry_path()?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).await?;
-    }
-    fs::write(&path, serde_json::to_vec_pretty(&reg)?).await?;
-    eprintln!("Saved registry: {}", path.display());
-    Ok(())
-}
-
-async fn load_registry() -> Result<Registry> {
-    let path = registry_path()?;
-    if path.exists() {
-        let data = fs::read_to_string(&path).await?;
-        Ok(serde_json::from_str(&data)?)
-    } else {
-        Ok(Registry::default())
-    }
-}
-
-fn registry_path() -> Result<PathBuf> {
-    let proj = ProjectDirs::from("dev", "WebAppOpener", "WebAppOpener")
-        .ok_or_else(|| eyre!("Could not resolve config dir"))?;
-    Ok(proj.config_dir().join("registry.json"))
-}
-
-fn sanitize_name(name: &str) -> String {
-    let mut s = name.to_string();
-    s.retain(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if s.is_empty() {
-        s = "app".into();
-    }
-    s
-}
-
 /// Creates a user desktop app with optional custom icon
 async fn create_user_desktop_app_with_icon(
     browser: &Browser,
@@ -1804,7 +1719,7 @@ async fn create_user_desktop_app_with_icon(
         sanitized,
         url
     );
-    vprintln!("Exec command for user desktop: {}", exec_cmd);
+    debug!("Exec command for user desktop: {}", exec_cmd);
 
     let desktop_contents = format!(
         "[Desktop Entry]
@@ -1829,7 +1744,7 @@ Categories=Network;
     fs::create_dir_all(&desktop_dir).await?;
     let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
     fs::write(&desktop_file, desktop_contents).await?;
-    vprintln!("Wrote desktop file: {}", desktop_file.display());
+    debug!("Wrote desktop file: {}", desktop_file.display());
 
     Ok(AppEntry {
         name: app_name.to_string(),
@@ -1839,81 +1754,6 @@ Categories=Network;
         browser: browser.name.clone(),
         kind: AppKind::AppWindow,
     })
-}
-
-/// Fetches icon URL from dashboardicons.com
-async fn fetch_dashboard_icon(client: &Client, app_name: &str) -> Result<String> {
-    // Search for icon
-    let search_url = format!(
-        "https://dashboardicons.com/icons?q={}",
-        app_name.replace(' ', "+")
-    );
-    vprintln!("Searching dashboardicons.com: {}", search_url);
-
-    let search_html = client.get(&search_url).send().await?.text().await?;
-
-    // Parse first result link
-    let doc = Html::parse_document(&search_html);
-    let selector = Selector::parse(".icon-grid a").map_err(|_| eyre!("Invalid selector"))?;
-
-    let first_result = doc
-        .select(&selector)
-        .next()
-        .and_then(|el| el.value().attr("href"))
-        .ok_or_else(|| eyre!("No icons found on dashboardicons.com"))?;
-
-    // Fetch icon page
-    let icon_page_url = format!("https://dashboardicons.com{}", first_result);
-    vprintln!("Fetching icon page: {}", icon_page_url);
-
-    let icon_page_html = client.get(&icon_page_url).send().await?.text().await?;
-
-    // Extract PNG image URL
-    let doc = Html::parse_document(&icon_page_html);
-    let selector = Selector::parse("img[src*='.png']").map_err(|_| eyre!("Invalid selector"))?;
-
-    let png_url = doc
-        .select(&selector)
-        .next()
-        .and_then(|el| el.value().attr("src"))
-        .ok_or_else(|| eyre!("No PNG icon found"))?;
-
-    // Convert to absolute URL if needed
-    if png_url.starts_with("http") {
-        Ok(png_url.to_string())
-    } else {
-        Ok(format!("https://dashboardicons.com{}", png_url))
-    }
-}
-
-/// Downloads icon and validates it's a PNG
-async fn download_icon_png(client: &Client, icon_url: &str) -> Result<PathBuf> {
-    vprintln!("Downloading icon: {}", icon_url);
-
-    let bytes = client
-        .get(icon_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-
-    // Validate PNG magic bytes
-    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err(eyre!("Downloaded file is not a valid PNG"));
-    }
-
-    let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
-    let icons_dir = base.data_dir().join("webappopener").join("icons");
-    fs::create_dir_all(&icons_dir).await?;
-
-    // Generate filename from URL
-    let filename = format!("icon_{}.png", std::process::id());
-    let path = icons_dir.join(filename);
-    fs::write(&path, &bytes).await?;
-
-    vprintln!("Saved icon to: {}", path.display());
-    Ok(path)
 }
 
 async fn create_user_desktop_app_with_cached_html(
@@ -1933,7 +1773,7 @@ async fn create_user_desktop_app_with_cached_html(
         sanitized,
         url
     );
-    vprintln!("Exec command for user desktop: {}", exec_cmd);
+    debug!("Exec command for user desktop: {}", exec_cmd);
 
     let icon_path = try_fetch_site_icon_from_html(client, url, html).await.ok();
 
@@ -1960,7 +1800,7 @@ Categories=Network;
     fs::create_dir_all(&desktop_dir).await?;
     let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
     fs::write(&desktop_file, desktop_contents).await?;
-    vprintln!("Wrote desktop file: {}", desktop_file.display());
+    debug!("Wrote desktop file: {}", desktop_file.display());
 
     // No need to launch the browser for per-user --app entries.
     // We can record the registry entry immediately since we control the desktop file.
@@ -1991,7 +1831,7 @@ async fn try_fetch_site_icon_from_html(
         return Err(eyre!("No icon link"));
     };
     let icon_url = base.join(&href)?;
-    vprintln!("Fetching site icon: {}", icon_url);
+    debug!("Fetching site icon: {}", icon_url);
     let bytes = client
         .get(icon_url.as_str())
         .send()
@@ -2011,7 +1851,7 @@ async fn try_fetch_site_icon_from_html(
         .unwrap_or("icon.png");
     let path = icons_dir.join(name);
     fs::write(&path, &bytes).await?;
-    vprintln!("Saved icon to: {}", path.display());
+    debug!("Saved icon to: {}", path.display());
     Ok(path)
 }
 
@@ -2104,95 +1944,6 @@ fn shlex_split(cmd: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
-// Predicate used by finalize/install to decide if a desktop entry matches the app
-fn desktop_file_matches(
-    txt: &str,
-    app_name: &str,
-    url: &str,
-    expected_app_id: Option<&str>,
-) -> (bool, bool, bool, bool, bool) {
-    assert!(
-        !app_name.trim().is_empty(),
-        "expected_name must be non-empty"
-    );
-    assert!(!url.trim().is_empty(), "expected_url must be non-empty");
-
-    // Name can be localized: Name[xx]=, so allow both
-    let mut name_ok = false;
-    let mut name_contains_url = false;
-    let mut exec_line: Option<String> = None;
-    let mut startup_wm_class: Option<String> = None;
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("Name=") {
-            let trimmed = rest.trim();
-            if trimmed == app_name {
-                name_ok = true;
-            }
-            // Chrome puts the URL in Name field for managed PWAs
-            if trimmed.to_lowercase().contains(&url.to_lowercase()) {
-                name_contains_url = true;
-            }
-        } else if line.starts_with("Name[")
-            && let Some(eq_idx) = line.find('=')
-        {
-            let val = &line[eq_idx + 1..];
-            let trimmed = val.trim();
-            if trimmed == app_name {
-                name_ok = true;
-            }
-            if trimmed.to_lowercase().contains(&url.to_lowercase()) {
-                name_contains_url = true;
-            }
-        }
-        if let Some(rest) = line.strip_prefix("Exec=") {
-            exec_line = Some(rest.trim().to_string());
-        }
-        if let Some(rest) = line.strip_prefix("StartupWMClass=") {
-            startup_wm_class = Some(rest.trim().to_string());
-        }
-    }
-
-    // URL may not be present for managed PWAs; still check for textual presence
-    let matched_url = txt.contains(url);
-
-    // Check for app_id match if we have an expected app_id
-    let mut matched_expected_app_id = false;
-    if let Some(expected_id) = expected_app_id {
-        // Check in Exec line for --app-id=expected_id
-        if let Some(ref exec) = exec_line
-            && exec.contains(&format!("--app-id={}", expected_id))
-        {
-            matched_expected_app_id = true;
-        }
-        // Check in StartupWMClass for crx_expected_id
-        if let Some(ref wm_class) = startup_wm_class
-            && wm_class == &format!("crx_{}", expected_id)
-        {
-            matched_expected_app_id = true;
-        }
-    }
-
-    let matched_appid = exec_line
-        .as_ref()
-        .map(|e| e.contains("--app-id="))
-        .unwrap_or(false);
-    let bad_default_profile = exec_line
-        .as_ref()
-        .map(|e| e.contains("--profile-directory=Default"))
-        .unwrap_or(false);
-    // Accept if: name matches OR name contains URL (Chrome managed PWA pattern) OR app_id matches
-    let overall_ok = (name_ok || name_contains_url || matched_expected_app_id)
-        && (matched_url || matched_appid || matched_expected_app_id)
-        && !bad_default_profile;
-    (
-        name_ok,
-        matched_url,
-        matched_appid,
-        matched_expected_app_id,
-        overall_ok,
-    )
-}
-
 // Choose the best candidate by modified time, preferring files modified after start_time
 async fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Option<PathBuf> {
     let mut newer: Vec<(PathBuf, SystemTime)> = vec![];
@@ -2212,13 +1963,6 @@ async fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Optio
         v.into_iter().map(|(p, _)| p).next_back()
     };
     pick(newer).or_else(|| pick(all))
-}
-
-#[derive(Debug, Clone)]
-struct DesktopCandidate {
-    path: PathBuf,
-    text: String,
-    modified: SystemTime,
 }
 
 fn exec_from_text(txt: &str) -> Option<String> {

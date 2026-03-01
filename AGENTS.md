@@ -120,9 +120,32 @@ cargo clippy --all-features -- -D warnings
 
 ```
 src/
-  main.rs      # CLI entry point, command dispatch
-  oxide.rs     # Headless browser automation with chromiumoxide
-Cargo.toml     # Dependencies and metadata
+  main.rs                   # CLI entry point, command dispatch
+  domain/                   # Pure domain types and logic
+    mod.rs                  # Module exports
+    app_kind.rs             # AppKind enum
+    browser.rs              # Browser struct
+    desktop_candidate.rs    # DesktopCandidate struct
+    manifest.rs             # ManifestInfo struct
+    registry.rs             # AppEntry and Registry structs
+    util.rs                 # Pure utility functions
+  infra/                    # I/O operations (filesystem, HTTP, etc.)
+    mod.rs
+    browser.rs
+    desktop.rs
+    filesystem.rs
+    http.rs
+    policy.rs
+    registry.rs
+  app/                      # Application use cases (orchestration)
+    mod.rs
+    install.rs
+    launch.rs
+    list.rs
+    ports.rs
+    remove.rs
+Cargo.toml                  # Dependencies and metadata
+build.rs                    # Quality gate build script
 ```
 
 ## Common Patterns
@@ -171,13 +194,30 @@ When working on changes, follow this branch-based workflow:
      - "Fix URL resolution to handle absolute paths correctly"
      - "Remove unused chromiumoxide dependency"
 
-3. **Fix all Clippy warnings before merging**:
+3. **Fix all Clippy warnings and pass quality gate before merging**:
    ```bash
+   # Check and fix Clippy warnings
    cargo clippy --all-features -- -D warnings
+   
+   # Ensure code is properly formatted
+   cargo fmt
+   
+   # Run tests
+   cargo test
+   
+   # Run quality gate (MUST PASS before merging)
+   WAO_QUALITY_GATE=1 cargo build
    ```
-   - All warnings must be resolved before the branch can be merged
-   - Run `cargo fmt` to ensure code is properly formatted
-   - Run `cargo test` to verify all tests pass
+   - All Clippy warnings must be resolved
+   - Quality gate must pass with zero violations
+   - Review the quality report at `target/debug/metrics/report.md`
+   - If violations exist, refactor code to reduce complexity before merging
+   - Tests must pass
+   
+   **Quality Gate Thresholds:**
+   - Cyclomatic complexity: ≤15 (warning >10)
+   - Cognitive complexity: ≤20 (warning >15)
+   - Function arguments: ≤6
 
 4. **Merge back when done**:
    ```bash
@@ -196,6 +236,7 @@ This approach:
 
 - `WAO_VERBOSE`: Enable verbose output (1/true/yes)
 - `WAO_DEV`: Enable dev mode (1/true/yes)
+- `WAO_QUALITY_GATE`: Enable quality gate checks during build (1/true). When enabled, the build will fail if code complexity thresholds are exceeded. See quality gate section above.
 - `XDG_DATA_HOME`: User data directory
 - `XDG_DATA_DIRS`: System data directories
 - `LC_ALL` / `LANG`: Language settings for HTTP requests

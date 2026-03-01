@@ -1,0 +1,183 @@
+# WebAppOpener
+
+A command-line tool for installing and launching web applications (PWAs) on Linux using Chromium-based browsers.
+
+## Features
+
+- **Install web apps** from any URL with automatic manifest detection
+- **Launch installed apps** quickly from the command line
+- **Manage app registry** to track all your installed web applications
+- **Support for managed PWAs** via Chrome policies (requires root for system-wide installation)
+- **Simple app windows** for per-user installations (no root required)
+- **Automatic icon fetching** from dashboardicons.com
+- **Quality gate enforcement** to maintain code quality
+
+## Installation
+
+```bash
+cargo build --release
+```
+
+The binary will be available at `target/release/web_app_opener`.
+
+## Usage
+
+### Install a web app
+
+```bash
+# Install from URL
+wao install https://example.com
+
+# Install with custom name
+wao install https://example.com --name "My App"
+
+# Install with timeout (for slow connections)
+wao install https://example.com --timeout 60
+```
+
+### Launch an installed app
+
+```bash
+# Launch by name
+wao launch "My App"
+
+# Interactive selection
+wao launch
+```
+
+### List installed apps
+
+```bash
+wao list
+```
+
+### Remove an app
+
+```bash
+# Remove by name
+wao remove "My App"
+
+# Interactive selection
+wao remove
+```
+
+## Architecture
+
+This project follows **Clean Architecture** principles with clear separation of concerns:
+
+### Project Structure
+
+```
+src/
+├── main.rs              # CLI entry point and command dispatch
+├── domain/              # Pure domain types and logic (no I/O)
+│   ├── app_kind.rs      # AppKind enum (ManagedPwa, AppWindow)
+│   ├── browser.rs       # Browser struct
+│   ├── desktop_candidate.rs  # DesktopCandidate for scanning
+│   ├── manifest.rs      # ManifestInfo from web app manifest
+│   ├── registry.rs      # AppEntry and Registry types
+│   └── util.rs          # Pure utility functions
+├── infra/               # I/O operations (side effects isolated)
+│   ├── browser.rs       # Browser detection
+│   ├── desktop.rs       # Desktop file operations
+│   ├── filesystem.rs    # Filesystem utilities
+│   ├── http.rs          # HTTP client operations
+│   ├── policy.rs        # Chrome policy management
+│   └── registry.rs      # Registry persistence
+└── app/                 # Application use cases (orchestration)
+    ├── install.rs       # (placeholder)
+    ├── launch.rs        # (placeholder)
+    ├── list.rs          # (placeholder)
+    ├── ports.rs         # (placeholder)
+    └── remove.rs        # (placeholder)
+```
+
+### Design Principles
+
+1. **Domain-Driven Design**: Domain types are pure data structures with no side effects
+2. **Dependency Inversion**: Application layer depends on domain, infrastructure implements interfaces
+3. **Single Responsibility**: Each module has one reason to change
+4. **Testability**: Pure functions are easily unit tested; I/O is mocked via traits
+
+### Quality Gate
+
+This project enforces code quality through an automated quality gate:
+
+```bash
+# Run quality gate (must pass before merging)
+WAO_QUALITY_GATE=1 cargo build
+```
+
+**Thresholds:**
+- Cyclomatic complexity: ≤15
+- Cognitive complexity: ≤20
+- Function arguments: ≤6
+
+Quality reports are generated in `target/debug/metrics/` with timestamped reports.
+
+## Configuration
+
+### Environment Variables
+
+- `WAO_VERBOSE=1` - Enable verbose (debug) output
+- `WAO_DEV=1` - Enable development mode
+- `RUST_LOG=debug` - Set tracing log level
+
+### Tracing
+
+This project uses the `tracing` crate for structured logging:
+
+```bash
+# Enable debug logging
+RUST_LOG=debug wao install https://example.com
+
+# Enable trace logging (very verbose)
+RUST_LOG=trace wao install https://example.com
+```
+
+## Development
+
+### Running Tests
+
+```bash
+# Run all tests
+cargo test
+
+# Run with output
+cargo test -- --nocapture
+```
+
+### Code Quality
+
+```bash
+# Check formatting
+cargo fmt -- --check
+
+# Run clippy
+cargo clippy --all-features -- -D warnings
+
+# Run quality gate
+WAO_QUALITY_GATE=1 cargo build
+```
+
+## Supported Browsers
+
+- Google Chrome (stable, beta, unstable)
+- Chromium
+- Brave
+- Vivaldi
+- Microsoft Edge
+- Opera
+- Iridium
+- Yandex Browser
+
+## License
+
+MIT
+
+## Contributing
+
+1. Ensure all tests pass: `cargo test`
+2. Ensure quality gate passes: `WAO_QUALITY_GATE=1 cargo build`
+3. Ensure no clippy warnings: `cargo clippy --all-features -- -D warnings`
+4. Make atomic commits with clear messages
