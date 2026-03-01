@@ -637,63 +637,74 @@ async fn list_flow() -> Result<()> {
     Ok(())
 }
 
+/// Resolves which app to remove, prompting user if needed.
+fn resolve_app_to_remove(name_opt: Option<String>, reg: &Registry) -> Result<String> {
+    match name_opt {
+        Some(n) => Ok(n),
+        None => {
+            if reg.apps.is_empty() {
+                return Err(eyre!("No apps installed."));
+            }
+            let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+            Ok(Select::new("Select app to remove:", options).prompt()?)
+        }
+    }
+}
+
+/// Reports the result of policy URL removal.
+fn report_policy_removal(changed: usize, dir: &Path) {
+    if changed > 0 {
+        eprintln!(
+            "Removed policy entry for URL ({} file{} updated)",
+            changed,
+            if changed == 1 { "" } else { "s" }
+        );
+    } else {
+        vprintln!("No matching policy entries found to remove in {}", dir.display());
+    }
+}
+
+/// Attempts to remove policy URL for a managed PWA.
+async fn remove_managed_policy(entry: &AppEntry) {
+    if !matches!(entry.kind, AppKind::ManagedPwa) {
+        return;
+    }
+
+    let Some(dir) = policy_dir_for_browser_name(&entry.browser) else {
+        vprintln!("No known policy dir for browser: {}", entry.browser);
+        return;
+    };
+
+    match remove_policy_url(&dir, &entry.url).await {
+        Ok(changed) => report_policy_removal(changed, &dir),
+        Err(e) => eprintln!("Warning: failed to update managed policy: {}", e),
+    }
+}
+
 async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     let reg_path = registry_path()?;
     if !reg_path.exists() {
         return Err(eyre!("Registry not found"));
     }
-    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path).await?)?;
 
-    let name = match name_opt {
-        Some(n) => n,
-        None => {
-            if reg.apps.is_empty() {
-                return Err(eyre!("No apps installed."));
-            }
-            let options = reg
-                .apps
-                .values()
-                .map(|a| a.name.clone())
-                .collect::<Vec<_>>();
-            Select::new("Select app to remove:", options).prompt()?
-        }
-    };
+    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path).await?)?;
+    let name = resolve_app_to_remove(name_opt, &reg)?;
 
     let key = name.to_lowercase();
     let Some(entry) = reg.apps.remove(&key) else {
         return Err(eyre!("App not found"));
     };
 
+    // Remove managed policy if applicable (before consuming desktop_file)
+    remove_managed_policy(&entry).await;
+
+    // Remove desktop file
     if let Some(df) = entry.desktop_file {
         vprintln!("Removing desktop file: {}", df.display());
-        let _ = fs::remove_file(df).await?;
+        let _ = fs::remove_file(df).await;
     }
-    // If this was a managed PWA, also remove the URL from managed policy
-    if matches!(entry.kind, AppKind::ManagedPwa) {
-        if let Some(dir) = policy_dir_for_browser_name(&entry.browser) {
-            match remove_policy_url(&dir, &entry.url).await {
-                Ok(changed) => {
-                    if changed > 0 {
-                        eprintln!(
-                            "Removed policy entry for URL ({} file{} updated)",
-                            changed,
-                            if changed == 1 { "" } else { "s" }
-                        );
-                    } else {
-                        vprintln!(
-                            "No matching policy entries found to remove in {}",
-                            dir.display()
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Warning: failed to update managed policy: {}", e);
-                }
-            }
-        } else {
-            vprintln!("No known policy dir for browser: {}", entry.browser);
-        }
-    }
+
+    // Save updated registry
     fs::write(&reg_path, serde_json::to_vec_pretty(&reg)?).await?;
     println!("Removed {}", entry.name);
     Ok(())
