@@ -940,38 +940,18 @@ async fn managed_install(
     Ok(child)
 }
 
-async fn finalize_after_install(
-    browser: &Browser,
+/// Polls for desktop files until timeout or match found.
+async fn poll_for_desktop_file(
+    app_dirs: &[PathBuf],
     app_name: &str,
     url: &str,
-    kind: AppKind,
-    user_desktop: Option<PathBuf>,
-    timeout: Duration,
-    mut browser_child: Option<Child>,
     expected_app_id: Option<&str>,
-) -> Result<AppEntry> {
-    // Collect candidate desktop entries across all known application dirs
-    let app_dirs = application_dirs();
-
-    // Capture start time to prefer new/updated entries
-    let start_time = SystemTime::now();
+    timeout: Duration,
+    start_time: SystemTime,
+) -> Option<PathBuf> {
+    use indicatif::{ProgressBar, ProgressStyle};
 
     let deadline = Instant::now() + timeout;
-    // Real-world desktop entry names look like:
-    // chrome-<appId>-Profile_*.desktop or chromium-... etc.
-    // NOTE: raw strings need only a single backslash to escape '.' in regex (unused now)
-    let _re = Regex::new(r"^(chrome|google-chrome|chromium|brave|vivaldi)-.*\.desktop$")?;
-
-    vprintln!(
-        "Scanning application dirs: {}",
-        app_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-
-    let mut found: Option<PathBuf> = None;
     let pb = ProgressBar::new_spinner();
     let style = ProgressStyle::with_template("{spinner} {msg}")
         .unwrap()
@@ -979,127 +959,179 @@ async fn finalize_after_install(
     pb.set_style(style);
     pb.set_message("Waiting for desktop entry in application dirs".to_string());
     pb.enable_steady_tick(Duration::from_millis(120));
+
     while Instant::now() < deadline {
         pb.tick();
-        // Build candidate list and use pure selector
-        let mut cands: Vec<DesktopCandidate> = vec![];
-        for desktop_dir in &app_dirs {
-            if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
-                while let Ok(Some(e)) = entries.next_entry().await {
-                    let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                        && let (Ok(txt), Ok(meta)) =
-                            (fs::read_to_string(&p).await, fs::metadata(&p).await)
-                        && let Ok(mt) = meta.modified()
-                    {
-                        cands.push(DesktopCandidate {
-                            path: p,
-                            text: txt,
-                            modified: mt,
-                        });
-                    }
-                }
-            }
+
+        if let Some(found) = try_select_desktop(app_dirs, app_name, url, expected_app_id, start_time, &pb).await {
+            pb.finish_and_clear();
+            return Some(found);
         }
-        // Find all matches first
-        let mut matches: Vec<&DesktopCandidate> = cands
-            .iter()
-            .filter(|c| {
-                let (_, _, _, _, ok) =
-                    desktop_file_matches(&c.text, app_name, url, expected_app_id);
-                ok
-            })
-            .collect();
-        // Prefer newly modified
-        let mut newer: Vec<&DesktopCandidate> = matches
-            .iter()
-            .copied()
-            .filter(|c| c.modified >= start_time)
-            .collect();
-        let set = if !newer.is_empty() {
-            &mut newer
-        } else {
-            &mut matches
-        };
-        if !set.is_empty() {
-            // Find latest time among candidates
-            set.sort_by_key(|c| c.modified);
-            let latest = set.last().unwrap().modified;
-            let latest_group: Vec<&DesktopCandidate> = set
-                .iter()
-                .copied()
-                .filter(|c| c.modified == latest)
-                .collect();
-            if latest_group.len() == 1 {
-                let sel = latest_group[0];
-                vprintln!("Selected desktop: {}", sel.path.display());
-                found = Some(sel.path.clone());
-                break;
-            } else {
-                // Disambiguate by prompting user
-                pb.finish_and_clear();
-                if let Some(choice) = prompt_choose_desktop(&latest_group) {
-                    vprintln!("User selected desktop: {}", choice.display());
-                    found = Some(choice);
-                    break;
-                }
-            }
-        }
+
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    pb.finish_and_clear();
 
-    // Best-effort shutdown of the browser we spawned
-    if let Some(mut child) = browser_child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    pb.finish_and_clear();
+    None
+}
+
+/// Attempts a single scan and selection of desktop file.
+async fn try_select_desktop(
+    app_dirs: &[PathBuf],
+    app_name: &str,
+    url: &str,
+    expected_app_id: Option<&str>,
+    start_time: SystemTime,
+    pb: &indicatif::ProgressBar,
+) -> Option<PathBuf> {
+    let cands = collect_desktop_candidates(app_dirs).await;
+    let matches: Vec<&DesktopCandidate> = cands
+        .iter()
+        .filter(|c| {
+            let (_, _, _, _, ok) = desktop_file_matches(&c.text, app_name, url, expected_app_id);
+            ok
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return None;
     }
 
-    // If not found during the loop, final fallback: pick newest matching candidate
-    if found.is_none() {
-        let mut paths = vec![];
-        for desktop_dir in &app_dirs {
-            if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
-                while let Ok(Some(e)) = entries.next_entry().await {
-                    let p = e.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                        && let Ok(txt) = fs::read_to_string(&p).await
-                    {
-                        let (_, _, _, _, ok) =
-                            desktop_file_matches(&txt, app_name, url, expected_app_id);
-                        if ok {
-                            paths.push(p);
-                        }
+    let newer: Vec<&DesktopCandidate> = matches.iter().copied().filter(|c| c.modified >= start_time).collect();
+    let candidates = if newer.is_empty() { matches } else { newer };
+
+    select_from_group(&candidates, pb)
+}
+
+/// Selects best candidate from a group, handling ties.
+fn select_from_group(candidates: &[&DesktopCandidate], pb: &indicatif::ProgressBar) -> Option<PathBuf> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut sorted: Vec<_> = candidates.iter().copied().collect();
+    sorted.sort_by_key(|c| c.modified);
+    let latest = sorted.last()?.modified;
+
+    let latest_group: Vec<_> = sorted.into_iter().filter(|c| c.modified == latest).collect();
+
+    if latest_group.len() == 1 {
+        let sel = latest_group[0];
+        vprintln!("Selected desktop: {}", sel.path.display());
+        return Some(sel.path.clone());
+    }
+
+    // Multiple candidates - prompt user
+    pb.finish_and_clear();
+    prompt_choose_desktop(&latest_group).map(|choice| {
+        vprintln!("User selected desktop: {}", choice.display());
+        choice
+    })
+}
+
+/// Shuts down browser process gracefully.
+async fn shutdown_browser_process(mut child: Option<Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Fallback search for desktop file after polling fails.
+async fn fallback_desktop_search(
+    app_dirs: &[PathBuf],
+    app_name: &str,
+    url: &str,
+    expected_app_id: Option<&str>,
+    start_time: SystemTime,
+) -> Option<PathBuf> {
+    let mut paths = vec![];
+
+    for dir in app_dirs {
+        if let Ok(mut entries) = fs::read_dir(dir).await {
+            while let Ok(Some(e)) = entries.next_entry().await {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                    continue;
+                }
+                if let Ok(txt) = fs::read_to_string(&p).await {
+                    let (_, _, _, _, ok) = desktop_file_matches(&txt, app_name, url, expected_app_id);
+                    if ok {
+                        paths.push(p);
                     }
                 }
             }
         }
-        if let Some(best) = pick_best_candidate(&paths, start_time).await {
-            vprintln!("Fallback picked candidate: {}", best.display());
-            found = Some(best);
-        }
     }
 
-    let (exec_cmd, desktop_file) = if let Some(p) = found {
-        let exec = extract_exec_from_desktop(&p).await?;
-        vprintln!("Extracted Exec from managed desktop: {}", exec);
-        (exec, Some(p))
-    } else if let Some(p) = user_desktop {
-        let exec = extract_exec_from_desktop(&p).await?;
-        vprintln!("Extracted Exec from user desktop: {}", exec);
-        (exec, Some(p))
+    pick_best_candidate(&paths, start_time).await.map(|best| {
+        vprintln!("Fallback picked candidate: {}", best.display());
+        best
+    })
+}
+
+/// Determines which desktop file to use.
+async fn resolve_desktop_file(
+    found: Option<PathBuf>,
+    user_desktop: Option<PathBuf>,
+) -> Result<(String, Option<PathBuf>), ()> {
+    match (found, user_desktop) {
+        (Some(p), _) => {
+            let exec = extract_exec_from_desktop(&p).await.map_err(|_| ())?;
+            vprintln!("Extracted Exec from managed desktop: {}", exec);
+            Ok((exec, Some(p)))
+        }
+        (None, Some(p)) => {
+            let exec = extract_exec_from_desktop(&p).await.map_err(|_| ())?;
+            vprintln!("Extracted Exec from user desktop: {}", exec);
+            Ok((exec, Some(p)))
+        }
+        (None, None) => Err(()),
+    }
+}
+
+async fn finalize_after_install(
+    browser: &Browser,
+    app_name: &str,
+    url: &str,
+    kind: AppKind,
+    user_desktop: Option<PathBuf>,
+    timeout: Duration,
+    browser_child: Option<Child>,
+    expected_app_id: Option<&str>,
+) -> Result<AppEntry> {
+    let app_dirs = application_dirs();
+    let start_time = SystemTime::now();
+
+    vprintln!(
+        "Scanning application dirs: {}",
+        app_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
+
+    // Phase 1: Poll for desktop file
+    let found = poll_for_desktop_file(&app_dirs, app_name, url, expected_app_id, timeout, start_time).await;
+
+    // Phase 2: Shutdown browser
+    shutdown_browser_process(browser_child).await;
+
+    // Phase 3: Fallback search if needed
+    let found = if found.is_none() {
+        fallback_desktop_search(&app_dirs, app_name, url, expected_app_id, start_time).await
     } else {
-        return Err(eyre!(
-            "Failed to find installed desktop entry for '{}'",
-            app_name
-        ));
+        found
     };
 
-    // Patch the desktop file with the user's chosen name and additional metadata
-    if let Some(ref desktop_path) = desktop_file
-        && let Err(e) = patch_desktop_file(desktop_path, app_name).await
-    {
-        vprintln!("Warning: failed to patch desktop file: {}", e);
+    // Phase 4: Resolve desktop file and build entry
+    let (exec_cmd, desktop_file) = match resolve_desktop_file(found, user_desktop).await {
+        Ok(result) => result,
+        Err(_) => return Err(eyre!("Failed to find installed desktop entry for '{}'", app_name)),
+    };
+
+    // Phase 5: Patch desktop file
+    if let Some(ref path) = desktop_file {
+        if let Err(e) = patch_desktop_file(path, app_name).await {
+            vprintln!("Warning: failed to patch desktop file: {}", e);
+        }
     }
 
     Ok(AppEntry {
