@@ -14,3 +14,7 @@ pub mod filesystem;
 pub mod http;
 pub mod policy;
 pub mod registry;
+
+// Re-export commonly used functions
+pub use filesystem::application_dirs;
+pub use http::{download_icon_png, fetch_dashboard_icon, fetch_page_html, http_client, make_user_agent};
