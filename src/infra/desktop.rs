@@ -7,43 +7,40 @@ use tokio::fs;
 use crate::domain::DesktopCandidate;
 use crate::desktop_file_matches;
 
+/// Attempts to read a desktop file and create a DesktopCandidate.
+async fn try_read_desktop_file(path: PathBuf) -> Option<DesktopCandidate> {
+    // Validate it's a .desktop file
+    if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
+        return None;
+    }
+    
+    // Read file content
+    let text = fs::read_to_string(&path).await.ok()?;
+    
+    // Get modification time
+    let meta = fs::metadata(&path).await.ok()?;
+    let modified = meta.modified().ok()?;
+    
+    Some(DesktopCandidate { path, text, modified })
+}
+
 /// Collects all desktop file candidates from application directories.
 pub async fn collect_desktop_candidates(app_dirs: &[PathBuf]) -> Vec<DesktopCandidate> {
-    let mut cands = Vec::new();
+    let mut candidates = Vec::new();
     
     for desktop_dir in app_dirs {
-        if let Ok(mut entries) = fs::read_dir(desktop_dir).await {
-            while let Ok(Some(e)) = entries.next_entry().await {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
-                    continue;
-                }
-                
-                let txt = match fs::read_to_string(&p).await {
-                    Ok(t) => t,
-                    _ => continue,
-                };
-                
-                let meta = match fs::metadata(&p).await {
-                    Ok(m) => m,
-                    _ => continue,
-                };
-                
-                let modified = match meta.modified() {
-                    Ok(m) => m,
-                    _ => continue,
-                };
-                
-                cands.push(DesktopCandidate {
-                    path: p,
-                    text: txt,
-                    modified,
-                });
+        let Ok(mut entries) = fs::read_dir(desktop_dir).await else {
+            continue;
+        };
+        
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Some(candidate) = try_read_desktop_file(entry.path()).await {
+                candidates.push(candidate);
             }
         }
     }
     
-    cands
+    candidates
 }
 
 /// Filters desktop candidates to only those matching the expected app.
