@@ -1,3 +1,8 @@
+//! Browser representation for web application management.
+//!
+//! Defines the Browser struct which holds information about
+//! a detected Chromium-based browser installation.
+
 use std::path::PathBuf;
 
 /// Represents a detected web browser installation.

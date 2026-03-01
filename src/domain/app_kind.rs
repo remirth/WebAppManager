@@ -1,3 +1,9 @@
+//! Application kind enumeration.
+//!
+//! Defines the two types of web application installations:
+//! - Managed PWAs (installed via browser policy)
+//! - Simple app windows (launched with --app flag)
+
 use serde::{Deserialize, Serialize};
 
 /// Represents the type of web application installation.
