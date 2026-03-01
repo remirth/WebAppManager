@@ -3,10 +3,9 @@
 use eyre::{Result, WrapErr};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
-use std::sync::atomic::Ordering;
 
 use crate::domain::Browser;
-use crate::TRACE_FETCH;
+use tracing::debug;
 
 /// Creates an HTTP client with the given user agent.
 pub fn http_client(ua: &str) -> Client {
@@ -89,21 +88,19 @@ pub async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
     let resp = req.send().await.wrap_err("GET page")?;
     let status = resp.status();
     if !status.is_success() {
-        if TRACE_FETCH.load(Ordering::Relaxed) {
-            // Attempt to read body for debugging
-            let body = resp.text().await.unwrap_or_default();
-            let preview = if body.len() > 2048 {
-                format!("{}…", &body[..2048])
-            } else {
-                body
-            };
-            eprintln!(
-                "fetch_page_html non-success status {} for url {}\nBody preview: {}",
-                status,
-                url,
-                preview
-            );
-        }
+        // Log error details at debug level
+        let body = resp.text().await.unwrap_or_default();
+        let preview = if body.len() > 2048 {
+            format!("{}…", &body[..2048])
+        } else {
+            body
+        };
+        debug!(
+            "fetch_page_html non-success status {} for url {}\nBody preview: {}",
+            status,
+            url,
+            preview
+        );
         return Err(eyre::eyre!("HTTP {} for {}", status, url));
     }
 
@@ -154,14 +151,14 @@ pub async fn fetch_dashboard_icon(client: &Client, app_name: &str) -> Result<Str
         "https://dashboardicons.com/icons?q={}",
         app_name.replace(' ', "+")
     );
-    crate::vprintln!("Searching dashboardicons.com: {}", search_url);
+    tracing::debug!("Searching dashboardicons.com: {}", search_url);
 
     let search_html = client.get(&search_url).send().await?.text().await?;
     let result_link = extract_icon_result_link(&search_html)?;
 
     // Fetch icon page
     let icon_page_url = format!("https://dashboardicons.com{}", result_link);
-    crate::vprintln!("Fetching icon page: {}", icon_page_url);
+    tracing::debug!("Fetching icon page: {}", icon_page_url);
 
     let icon_page_html = client.get(&icon_page_url).send().await?.text().await?;
     let png_url = extract_png_url(&icon_page_html)?;
@@ -174,7 +171,7 @@ pub async fn download_icon_png(client: &Client, icon_url: &str) -> Result<std::p
     use directories::BaseDirs;
     use tokio::fs;
 
-    crate::vprintln!("Downloading icon: {}", icon_url);
+    tracing::debug!("Downloading icon: {}", icon_url);
 
     let resp = client.get(icon_url).send().await?;
     let bytes = resp.bytes().await?;
@@ -197,7 +194,7 @@ pub async fn download_icon_png(client: &Client, icon_url: &str) -> Result<std::p
     let icon_path = icons_dir.join(filename);
 
     fs::write(&icon_path, &bytes).await?;
-    crate::vprintln!("Saved icon to: {}", icon_path.display());
+    tracing::debug!("Saved icon to: {}", icon_path.display());
 
     Ok(icon_path)
 }

@@ -6,11 +6,11 @@ use reqwest::Client;
 use scraper::{Html, Selector};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::process::{Child, Command};
+use tracing::{debug, info};
 use url::Url;
 
 mod app;
@@ -47,19 +47,6 @@ struct Cli {
     command: Commands,
 }
 
-pub static VERBOSE: AtomicBool = AtomicBool::new(false);
-static TRACE_FETCH: AtomicBool = AtomicBool::new(false);
-static TRACE_DEVTOOLS: AtomicBool = AtomicBool::new(false);
-
-#[macro_export]
-macro_rules! vprintln {
-    ($($t:tt)*) => {
-        if $crate::VERBOSE.load(Ordering::Relaxed) {
-            eprintln!($($t)*);
-        }
-    }
-}
-
 #[derive(Subcommand, Debug)]
 enum Commands {
     Install {
@@ -78,35 +65,34 @@ enum Commands {
     },
 }
 
-/// Parses boolean from environment variable.
-fn parse_env_bool(var: &str) -> bool {
-    std::env::var(var)
+/// Initializes tracing with appropriate log level based on CLI arguments.
+fn init_tracing(cli: &Cli) {
+    use tracing_subscriber::{fmt, EnvFilter};
+
+    let env_dev = std::env::var("WAO_DEV")
         .ok()
-        .map(|v| {
-            let vl = v.to_ascii_lowercase();
-            vl == "1" || vl == "true" || vl == "yes"
-        })
-        .unwrap_or(false)
-}
-
-/// Initializes global settings from CLI and environment.
-fn initialize_settings(cli: &Cli) {
-    let env_verbose = parse_env_bool("WAO_VERBOSE");
-    let env_dev = parse_env_bool("WAO_DEV");
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     let dev_build = cfg!(debug_assertions);
+    let verbose = cli.verbose || env_dev || dev_build;
 
-    VERBOSE.store(
-        cli.verbose || env_verbose || env_dev || dev_build,
-        Ordering::Relaxed,
-    );
-    TRACE_FETCH.store(cli.trace_fetch, Ordering::Relaxed);
-    TRACE_DEVTOOLS.store(cli.trace_devtools, Ordering::Relaxed);
+    let filter = if verbose {
+        EnvFilter::new("debug")
+    } else {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+    };
 
-    if VERBOSE.load(Ordering::Relaxed) {
-        eprintln!(
-            "[wao] Verbose mode enabled (dev_build={}, env_dev={}, env_verbose={}, cli={})",
-            dev_build, env_dev, env_verbose, cli.verbose
-        );
+    fmt::Subscriber::builder()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_thread_ids(false)
+        .with_file(false)
+        .with_line_number(false)
+        .with_level(true)
+        .init();
+
+    if verbose {
+        info!("Verbose mode enabled (dev_build={}, env_dev={}, cli={})", dev_build, env_dev, cli.verbose);
     }
 }
 
@@ -124,7 +110,7 @@ async fn dispatch_command(command: Commands) -> Result<()> {
 async fn main() -> Result<()> {
     color_eyre::install().ok();
     let cli = Cli::parse();
-    initialize_settings(&cli);
+    init_tracing(&cli);
     dispatch_command(cli.command).await
 }
 
@@ -135,7 +121,7 @@ async fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, Stri
         None => Text::new("Enter URL to install:").prompt()?,
     };
     let url = normalize_url(&url_input)?;
-    vprintln!("Install requested for URL: {}", url);
+    debug!("Install requested for URL: {}", url);
     Ok((url_input, url))
 }
 
@@ -156,7 +142,7 @@ async fn discover_manifest(
             has_manifest = true;
         }
 
-    vprintln!("Manifest detected: {}", has_manifest);
+    debug!("Manifest detected: {}", has_manifest);
     (manifest, has_manifest)
 }
 
@@ -242,7 +228,7 @@ fn resolve_app_name(
             .prompt()?
     };
 
-    vprintln!("Resolved app name: {}", app_name);
+    debug!("Resolved app name: {}", app_name);
     Ok(app_name)
 }
 
@@ -310,15 +296,14 @@ async fn check_existing_installation(
 
 /// Resolves the install URL from manifest start_url.
 fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
-    if let Some(m) = manifest && let Some(start_url) = &m.start_url {
-        if let Ok(base) = Url::parse(url) {
+    if let Some(m) = manifest && let Some(start_url) = &m.start_url
+        && let Ok(base) = Url::parse(url) {
             if let Ok(resolved) = base.join(start_url) {
-                vprintln!("Using manifest start_url: {}", resolved);
+                debug!("Using manifest start_url: {}", resolved);
                 return resolved.to_string();
             }
-            vprintln!("Failed to resolve start_url, using base URL");
+            debug!("Failed to resolve start_url, using base URL");
         }
-    }
     url.to_string()
 }
 
@@ -376,7 +361,7 @@ async fn perform_managed_install(
     timeout_secs: u64,
 ) -> Result<AppEntry> {
     eprintln!("Valid manifest found. Installing via managed policy (WebAppInstallForceList).");
-    vprintln!("Proceeding with managed install and waiting up to {}s", timeout_secs);
+    debug!("Proceeding with managed install and waiting up to {}s", timeout_secs);
 
     check_and_handle_duplicates(browser, install_url).await?;
 
@@ -420,7 +405,7 @@ async fn handle_managed_elevation(
     };
 
     eprintln!("Managed install requires root write access to {}", dir.display());
-    vprintln!("Policy dir not writable: {}", dir.display());
+    debug!("Policy dir not writable: {}", dir.display());
 
     let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
         .with_default(true)
@@ -443,7 +428,7 @@ async fn handle_managed_elevation(
 
     if choice.starts_with("Install per-user") {
         eprintln!("Falling back to per-user --app desktop entry (no root required).");
-        vprintln!("Creating per-user desktop entry");
+        debug!("Creating per-user desktop entry");
         let entry = create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
         save_entry(entry).await?;
     } else {
@@ -469,7 +454,7 @@ async fn perform_fallback_install(
     } else {
         eprintln!("No manifest found. Creating per-user --app desktop entry.");
     }
-    vprintln!("Creating per-user desktop entry");
+    debug!("Creating per-user desktop entry");
 
     let entry = create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
     save_entry(entry.clone()).await?;
@@ -592,7 +577,7 @@ async fn fetch_install_html(client: &Client, url: &str) -> String {
         Err(e) => {
             eprintln!("\n⚠️  Warning: Could not automatically fetch page content.");
             eprintln!("   This may be due to authentication requirements or bot protection.");
-            vprintln!("   Error details: {}", e);
+            debug!("   Error details: {}", e);
             String::new()
         }
     }
@@ -643,7 +628,7 @@ async fn launch_flow(name_opt: Option<String>) -> Result<()> {
     };
 
     eprintln!("Launching {}", app.name);
-    vprintln!("Exec command: {}", app.exec);
+    debug!("Exec command: {}", app.exec);
 
     let (exe, args) = build_launch_command(&app.exec)?;
     let status = Command::new(exe).args(args).spawn()?.wait().await?;
@@ -699,7 +684,7 @@ fn report_policy_removal(changed: usize, dir: &Path) {
             if changed == 1 { "" } else { "s" }
         );
     } else {
-        vprintln!("No matching policy entries found to remove in {}", dir.display());
+        debug!("No matching policy entries found to remove in {}", dir.display());
     }
 }
 
@@ -710,7 +695,7 @@ async fn remove_managed_policy(entry: &AppEntry) {
     }
 
     let Some(dir) = policy_dir_for_browser_name(&entry.browser) else {
-        vprintln!("No known policy dir for browser: {}", entry.browser);
+        debug!("No known policy dir for browser: {}", entry.browser);
         return;
     };
 
@@ -739,7 +724,7 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
 
     // Remove desktop file
     if let Some(df) = entry.desktop_file {
-        vprintln!("Removing desktop file: {}", df.display());
+        debug!("Removing desktop file: {}", df.display());
         let _ = fs::remove_file(df).await;
     }
 
@@ -902,7 +887,7 @@ fn get_xdg_default_browser() -> Option<String> {
         });
     
     if let Some(ref d) = default {
-        vprintln!("xdg default browser: {}", d);
+        debug!("xdg default browser: {}", d);
     }
     
     default
@@ -1068,7 +1053,7 @@ async fn can_write_policy(browser: &Browser) -> bool {
         // Try to create the directory if it doesn't exist; if this fails with
         // permission denied, we know elevation is required.
         if fs::create_dir_all(dir).await.is_err() {
-            vprintln!("create_dir_all failed for policy dir: {}", dir.display());
+            debug!("create_dir_all failed for policy dir: {}", dir.display());
             return false;
         }
         // Try to write a temp file to verify actual write permission
@@ -1076,11 +1061,11 @@ async fn can_write_policy(browser: &Browser) -> bool {
         match fs::write(&test_path, b"{}").await {
             Ok(_) => {
                 let _ = fs::remove_file(&test_path).await;
-                vprintln!("Policy dir writable: {}", dir.display());
+                debug!("Policy dir writable: {}", dir.display());
                 true
             }
             Err(e) => {
-                vprintln!("Policy dir not writable ({}): {}", dir.display(), e);
+                debug!("Policy dir not writable ({}): {}", dir.display(), e);
                 false
             }
         }
@@ -1113,10 +1098,10 @@ async fn managed_install(
         .await
         .wrap_err("write policy file")?;
     eprintln!("Updated policy: {}", policy_file.display());
-    vprintln!("Policy JSON: {}", merged);
+    debug!("Policy JSON: {}", merged);
 
     // Start browser to apply policy and trigger install
-    vprintln!(
+    debug!(
         "Spawning browser to apply policy: {}",
         browser.exe.display()
     );
@@ -1209,14 +1194,14 @@ fn select_from_group(candidates: &[&DesktopCandidate], pb: &indicatif::ProgressB
 
     if latest_group.len() == 1 {
         let sel = latest_group[0];
-        vprintln!("Selected desktop: {}", sel.path.display());
+        debug!("Selected desktop: {}", sel.path.display());
         return Some(sel.path.clone());
     }
 
     // Multiple candidates - prompt user
     pb.finish_and_clear();
     prompt_choose_desktop(&latest_group).inspect(|choice| {
-        vprintln!("User selected desktop: {}", choice.display());
+        debug!("User selected desktop: {}", choice.display());
     })
 }
 
@@ -1256,7 +1241,7 @@ async fn fallback_desktop_search(
     }
 
     pick_best_candidate(&paths, start_time).await.inspect(|best| {
-        vprintln!("Fallback picked candidate: {}", best.display());
+        debug!("Fallback picked candidate: {}", best.display());
     })
 }
 
@@ -1268,12 +1253,12 @@ async fn resolve_desktop_file(
     match (found, user_desktop) {
         (Some(p), _) => {
             let exec = extract_exec_from_desktop(&p).await.map_err(|_| ())?;
-            vprintln!("Extracted Exec from managed desktop: {}", exec);
+            debug!("Extracted Exec from managed desktop: {}", exec);
             Ok((exec, Some(p)))
         }
         (None, Some(p)) => {
             let exec = extract_exec_from_desktop(&p).await.map_err(|_| ())?;
-            vprintln!("Extracted Exec from user desktop: {}", exec);
+            debug!("Extracted Exec from user desktop: {}", exec);
             Ok((exec, Some(p)))
         }
         (None, None) => Err(()),
@@ -1296,7 +1281,7 @@ async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
     let app_dirs = application_dirs();
     let start_time = SystemTime::now();
 
-    vprintln!(
+    debug!(
         "Scanning application dirs: {}",
         app_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
     );
@@ -1321,11 +1306,10 @@ async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
     };
 
     // Phase 5: Patch desktop file
-    if let Some(ref path) = desktop_file {
-        if let Err(e) = patch_desktop_file(path, ctx.app_name).await {
-            vprintln!("Warning: failed to patch desktop file: {}", e);
+    if let Some(ref path) = desktop_file
+        && let Err(e) = patch_desktop_file(path, ctx.app_name).await {
+            debug!("Warning: failed to patch desktop file: {}", e);
         }
-    }
 
     Ok(AppEntry {
         name: ctx.app_name.to_string(),
@@ -1352,7 +1336,7 @@ async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
                 || current.starts_with("https://")
                 || current != user_name
             {
-                vprintln!(
+                debug!(
                     "[patch] Updating Name from '{}' to '{}'",
                     current,
                     user_name
@@ -1366,7 +1350,7 @@ async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
 
     if modified {
         fs::write(path, lines.join("\n")).await?;
-        vprintln!("[patch] Updated desktop file: {}", path.display());
+        debug!("[patch] Updated desktop file: {}", path.display());
     }
 
     Ok(())
@@ -1391,7 +1375,7 @@ async fn manual_install_flow(
     let start_time = SystemTime::now();
 
     // Spawn headful browser
-    vprintln!("Spawning browser: {}", browser.exe.display());
+    debug!("Spawning browser: {}", browser.exe.display());
     let mut child = TokioCommand::new(&browser.exe)
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -1436,7 +1420,7 @@ async fn manual_install_flow(
     let result = tokio::select! {
         // User pressed Enter
         _ = rx.recv() => {
-            vprintln!("User indicated installation complete");
+            debug!("User indicated installation complete");
             // Kill browser gracefully
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -1446,8 +1430,8 @@ async fn manual_install_flow(
         // Browser process exited
         status = child.wait() => {
             match status {
-                Ok(_) => vprintln!("Browser process exited"),
-                Err(e) => vprintln!("Browser process error: {}", e),
+                Ok(_) => debug!("Browser process exited"),
+                Err(e) => debug!("Browser process error: {}", e),
             }
             poll_handle.await.ok().flatten()
         }
@@ -1461,7 +1445,7 @@ async fn manual_install_flow(
 
         // Patch the desktop file with user's chosen name
         if let Err(e) = patch_desktop_file(&desktop_path, app_name).await {
-            vprintln!("Warning: failed to patch desktop file name: {}", e);
+            debug!("Warning: failed to patch desktop file name: {}", e);
         }
 
         let kind = infer_kind_from_exec(&exec);
@@ -1735,7 +1719,7 @@ async fn create_user_desktop_app_with_icon(
         sanitized,
         url
     );
-    vprintln!("Exec command for user desktop: {}", exec_cmd);
+    debug!("Exec command for user desktop: {}", exec_cmd);
 
     let desktop_contents = format!(
         "[Desktop Entry]
@@ -1760,7 +1744,7 @@ Categories=Network;
     fs::create_dir_all(&desktop_dir).await?;
     let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
     fs::write(&desktop_file, desktop_contents).await?;
-    vprintln!("Wrote desktop file: {}", desktop_file.display());
+    debug!("Wrote desktop file: {}", desktop_file.display());
 
     Ok(AppEntry {
         name: app_name.to_string(),
@@ -1789,7 +1773,7 @@ async fn create_user_desktop_app_with_cached_html(
         sanitized,
         url
     );
-    vprintln!("Exec command for user desktop: {}", exec_cmd);
+    debug!("Exec command for user desktop: {}", exec_cmd);
 
     let icon_path = try_fetch_site_icon_from_html(client, url, html).await.ok();
 
@@ -1816,7 +1800,7 @@ Categories=Network;
     fs::create_dir_all(&desktop_dir).await?;
     let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
     fs::write(&desktop_file, desktop_contents).await?;
-    vprintln!("Wrote desktop file: {}", desktop_file.display());
+    debug!("Wrote desktop file: {}", desktop_file.display());
 
     // No need to launch the browser for per-user --app entries.
     // We can record the registry entry immediately since we control the desktop file.
@@ -1847,7 +1831,7 @@ async fn try_fetch_site_icon_from_html(
         return Err(eyre!("No icon link"));
     };
     let icon_url = base.join(&href)?;
-    vprintln!("Fetching site icon: {}", icon_url);
+    debug!("Fetching site icon: {}", icon_url);
     let bytes = client
         .get(icon_url.as_str())
         .send()
@@ -1867,7 +1851,7 @@ async fn try_fetch_site_icon_from_html(
         .unwrap_or("icon.png");
     let path = icons_dir.join(name);
     fs::write(&path, &bytes).await?;
-    vprintln!("Saved icon to: {}", path.display());
+    debug!("Saved icon to: {}", path.display());
     Ok(path)
 }
 
