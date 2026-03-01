@@ -475,23 +475,106 @@ async fn perform_fallback_install(
     Ok(entry)
 }
 
+/// Executes the appropriate installation method based on manifest and permissions.
+async fn execute_installation(
+    browser: &Browser,
+    client: &Client,
+    app_name: &str,
+    url: &str,
+    html: &str,
+    manifest: Option<&ManifestInfo>,
+    has_manifest: bool,
+    timeout_secs: u64,
+) -> Result<()> {
+    if has_manifest && browser.policy_dir.is_some() {
+        let install_url = resolve_install_url(url, manifest);
+
+        if can_write_policy(browser).await {
+            perform_managed_install(browser, app_name, &install_url, manifest, timeout_secs).await?;
+        } else {
+            handle_managed_elevation(browser, url, app_name, timeout_secs, html, client).await?;
+        }
+    } else {
+        perform_fallback_install(browser, client, app_name, url, html, has_manifest).await?;
+    }
+    Ok(())
+}
+
+/// Handles manual manifest flow when auto-discovery fails.
+async fn handle_manual_flow(
+    client: &Client,
+    browser: &Browser,
+    url: &str,
+    name_opt: Option<String>,
+    manifest: &mut Option<ManifestInfo>,
+    has_manifest: &mut bool,
+    app_name_override: &mut Option<String>,
+) -> Result<bool> {
+    if *has_manifest || !url.is_empty() {
+        return Ok(false);
+    }
+
+    match handle_manual_manifest_input(client, browser, url, name_opt).await? {
+        Some((m, name_override)) => {
+            *manifest = Some(m);
+            *has_manifest = true;
+            *app_name_override = name_override;
+            Ok(false)
+        }
+        None => {
+            if manifest.is_none() && url.is_empty() {
+                eprintln!("Skipping manifest. Will create desktop shortcut with provided information...");
+            }
+            Ok(true)
+        }
+    }
+}
+
 async fn install_flow(
     url_opt: Option<String>,
     timeout_secs: u64,
     name_opt: Option<String>,
 ) -> Result<()> {
-    // Phase 1: Input collection
-    let (url_input, url) = collect_install_inputs(url_opt).await?;
-
-    // Phase 2: Browser detection
+    // Phase 1-3: Setup
+    let (_url_input, url) = collect_install_inputs(url_opt).await?;
     let browser = detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
     eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
-    vprintln!("Policy dir: {:?}", browser.policy_dir);
-
-    // Phase 3: Fetch page content
+    
     let ua = make_user_agent(&browser);
     let client = http_client(&ua);
-    let html = match fetch_page_html(&client, &url).await {
+    let html = fetch_install_html(&client, &url).await;
+
+    // Phase 4-5: Manifest handling
+    let (mut manifest, mut has_manifest) = discover_manifest(&client, &url, &html).await;
+    let mut app_name_override: Option<String> = None;
+
+    if handle_manual_flow(&client, &browser, &url, name_opt.clone(), &mut manifest, &mut has_manifest, &mut app_name_override).await? {
+        // Flow completed during manual handling
+        return Ok(());
+    }
+
+    // Phase 6-8: App name resolution and validation
+    let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt)?;
+
+    if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
+        create_simple_app_entry(&browser, &client, &app_name, &url).await?;
+        return Ok(());
+    }
+
+    if check_existing_installation(&app_name, &url, &browser).await?.is_some() {
+        return Ok(());
+    }
+
+    // Phase 9: Installation
+    execute_installation(&browser, &client, &app_name, &url, &html, manifest.as_ref(), has_manifest, timeout_secs).await?;
+
+    eprintln!("Done.");
+    Ok(())
+}
+
+/// Fetches HTML for install, with error handling.
+async fn fetch_install_html(client: &Client, url: &str) -> String {
+    match fetch_page_html(client, url).await {
         Ok(t) => t,
         Err(e) => {
             eprintln!("\n⚠️  Warning: Could not automatically fetch page content.");
@@ -499,64 +582,7 @@ async fn install_flow(
             vprintln!("   Error details: {}", e);
             String::new()
         }
-    };
-
-    // Phase 4: Manifest discovery
-    let (mut manifest, mut has_manifest) = discover_manifest(&client, &url, &html).await;
-    let mut app_name_override: Option<String> = None;
-
-    // Phase 5: Handle auth-required/manual install path
-    if !has_manifest && html.is_empty() {
-        match handle_manual_manifest_input(&client, &browser, &url, name_opt.clone()).await? {
-            Some((m, name_override)) => {
-                manifest = Some(m);
-                has_manifest = true;
-                app_name_override = name_override;
-            }
-            None => {
-                // User skipped or flow completed
-                if manifest.is_none() && html.is_empty() {
-                    eprintln!("Skipping manifest. Will create desktop shortcut with provided information...");
-                }
-            }
-        }
     }
-
-    // Phase 6: Resolve app name
-    let app_name = resolve_app_name(
-        manifest.as_ref(),
-        app_name_override.as_deref(),
-        &html,
-        &url,
-        name_opt,
-    )?;
-
-    // Phase 7: Handle simple --app creation (no manifest, no HTML)
-    if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
-        create_simple_app_entry(&browser, &client, &app_name, &url).await?;
-        return Ok(());
-    }
-
-    // Phase 8: Check for existing installation
-    if let Some(_entry) = check_existing_installation(&app_name, &url, &browser).await? {
-        return Ok(());
-    }
-
-    // Phase 9: Determine and execute install method
-    if has_manifest && browser.policy_dir.is_some() {
-        let install_url = resolve_install_url(&url, manifest.as_ref());
-
-        if can_write_policy(&browser).await {
-            perform_managed_install(&browser, &app_name, &install_url, manifest.as_ref(), timeout_secs).await?;
-        } else {
-            handle_managed_elevation(&browser, &url, &app_name, timeout_secs, &html, &client).await?;
-        }
-    } else {
-        perform_fallback_install(&browser, &client, &app_name, &url, &html, has_manifest).await?;
-    }
-
-    eprintln!("Done.");
-    Ok(())
 }
 
 /// Loads the registry from disk.
@@ -847,7 +873,8 @@ async fn try_fetch_manifest_directly(client: &Client, manifest_url: &str) -> Res
     })
 }
 
-fn detect_browser() -> Result<Option<Browser>> {
+/// Gets the default browser from xdg-settings.
+fn get_xdg_default_browser() -> Option<String> {
     let default = std::process::Command::new("xdg-settings")
         .arg("get")
         .arg("default-web-browser")
@@ -860,11 +887,17 @@ fn detect_browser() -> Result<Option<Browser>> {
                 None
             }
         });
+    
     if let Some(ref d) = default {
         vprintln!("xdg default browser: {}", d);
     }
+    
+    default
+}
 
-    let mut candidates = vec![
+/// Creates browser candidates list.
+fn create_browser_candidates() -> Vec<Browser> {
+    vec![
         Browser {
             name: "Google Chrome".into(),
             exe: which::which("google-chrome")
@@ -946,36 +979,35 @@ fn detect_browser() -> Result<Option<Browser>> {
                 .unwrap_or_else(|_| PathBuf::from("/usr/bin/yandex-browser")),
             policy_dir: Some(PathBuf::from("/etc/yandex-browser/policies/managed")),
         },
-    ];
+    ]
+}
 
-    candidates.retain(|b| b.exe.exists());
-
-    if candidates.is_empty() {
-        return Ok(None);
+/// Selects browser based on xdg default preference.
+fn select_by_xdg_default(candidates: &[Browser], default: &str) -> Option<Browser> {
+    let def_l = default.to_lowercase();
+    
+    if def_l.contains("chrome") {
+        return candidates.iter().find(|b| b.name.contains("Chrome")).cloned();
     }
-
-    if let Some(def) = default {
-        let def_l = def.to_lowercase();
-        if def_l.contains("chrome") {
-            if let Some(b) = candidates.iter().find(|b| b.name.contains("Chrome")) {
-                return Ok(Some(b.clone()));
-            }
-        } else if def_l.contains("chromium")
-            && let Some(b) = candidates.iter().find(|b| b.name.contains("Chromium"))
-        {
-            return Ok(Some(b.clone()));
-        } else if def_l.contains("brave")
-            && let Some(b) = candidates.iter().find(|b| b.name.contains("Brave"))
-        {
-            return Ok(Some(b.clone()));
-        } else if def_l.contains("vivaldi")
-            && let Some(b) = candidates.iter().find(|b| b.name.contains("Vivaldi"))
-        {
-            return Ok(Some(b.clone()));
-        }
+    
+    if def_l.contains("chromium") {
+        return candidates.iter().find(|b| b.name.contains("Chromium")).cloned();
     }
+    
+    if def_l.contains("brave") {
+        return candidates.iter().find(|b| b.name.contains("Brave")).cloned();
+    }
+    
+    if def_l.contains("vivaldi") {
+        return candidates.iter().find(|b| b.name.contains("Vivaldi")).cloned();
+    }
+    
+    None
+}
 
-    for pref in [
+/// Selects browser by preference order.
+fn select_by_preference(candidates: &[Browser]) -> Option<Browser> {
+    let preferences = [
         "Chromium",
         "Chromium (browser)",
         "Google Chrome",
@@ -987,20 +1019,36 @@ fn detect_browser() -> Result<Option<Browser>> {
         "Microsoft Edge",
         "Microsoft Edge (msedge)",
         "Opera",
-        "Opera (stable)",
-        "Iridium",
-        "Yandex Browser",
-    ] {
+    ];
+    
+    for pref in preferences {
         if let Some(b) = candidates.iter().find(|b| b.name == pref) {
-            return Ok(Some(b.clone()));
+            return Some(b.clone());
+        }
+    }
+    
+    candidates.first().cloned()
+}
+
+fn detect_browser() -> Result<Option<Browser>> {
+    let default = get_xdg_default_browser();
+    let mut candidates = create_browser_candidates();
+
+    candidates.retain(|b| b.exe.exists());
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    // Try to match xdg default browser
+    if let Some(def) = default {
+        if let Some(browser) = select_by_xdg_default(&candidates, &def) {
+            return Ok(Some(browser));
         }
     }
 
-    let chosen = candidates.first().cloned();
-    if let Some(ref c) = chosen {
-        vprintln!("Chose browser: {} ({})", c.name, c.exe.display());
-    }
-    Ok(chosen)
+    // Fall back to preference order
+    Ok(select_by_preference(&candidates))
 }
 
 async fn can_write_policy(browser: &Browser) -> bool {
