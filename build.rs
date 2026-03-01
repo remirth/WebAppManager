@@ -455,8 +455,27 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
         THRESHOLDS.nargs_max
     ));
 
-    let report_path = output_dir.join("report.md");
-    fs::write(&report_path, md).expect("Failed to write markdown report");
+    // Generate timestamped filename: report-YYYYMMDD-HHMMSS.md
+    let timestamp_compact = current_timestamp_compact();
+    let timestamped_path = output_dir.join(format!("report-{}.md", timestamp_compact));
+    fs::write(&timestamped_path, md).expect("Failed to write timestamped markdown report");
+
+    // Create/update symlink to latest report
+    let symlink_path = output_dir.join("report.md");
+    let _ = fs::remove_file(&symlink_path); // Remove old symlink if exists
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&timestamped_path, &symlink_path).expect("Failed to create symlink");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_file;
+        symlink_file(&timestamped_path, &symlink_path).expect("Failed to create symlink");
+    }
+
+    // Clean up old reports (keep last 50)
+    cleanup_old_reports(output_dir, 50);
 }
 
 fn generate_json_output(report: &QualityReport, output_dir: &Path) {
@@ -506,9 +525,39 @@ fn generate_json_output(report: &QualityReport, output_dir: &Path) {
         "files": files,
     });
 
-    let json_path = output_dir.join("latest.json");
-    fs::write(&json_path, serde_json::to_string_pretty(&output).unwrap())
-        .expect("Failed to write JSON output");
+    // Generate timestamped JSON filename: report-YYYYMMDD-HHMMSS.json
+    let timestamp_compact = current_timestamp_compact();
+    let timestamped_path = output_dir.join(format!("report-{}.json", timestamp_compact));
+    fs::write(&timestamped_path, serde_json::to_string_pretty(&output).unwrap())
+        .expect("Failed to write timestamped JSON output");
+
+    // Create/update symlink to latest JSON
+    let symlink_path = output_dir.join("latest.json");
+    let _ = fs::remove_file(&symlink_path); // Remove old symlink if exists
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&timestamped_path, &symlink_path).expect("Failed to create JSON symlink");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_file;
+        symlink_file(&timestamped_path, &symlink_path).expect("Failed to create JSON symlink");
+    }
+}
+
+/// Returns compact timestamp for filenames: YYYYMMDD-HHMMSS
+fn current_timestamp_compact() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now();
+    let since_epoch = now.duration_since(UNIX_EPOCH).expect("Time went backwards");
+    let secs = since_epoch.as_secs();
+
+    // Format as YYYYMMDD-HHMMSS for compact filenames
+    let datetime = chrono::DateTime::from_timestamp(secs as i64, 0).expect("Invalid timestamp");
+
+    datetime.format("%Y%m%d-%H%M%S").to_string()
 }
 
 fn current_timestamp() -> String {
@@ -522,4 +571,38 @@ fn current_timestamp() -> String {
     let datetime = chrono::DateTime::from_timestamp(secs as i64, 0).expect("Invalid timestamp");
 
     datetime.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Cleans up old timestamped reports, keeping only the last N.
+fn cleanup_old_reports(output_dir: &Path, keep_last: usize) {
+    let mut report_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+
+    // Collect all report files with timestamps
+    if let Ok(entries) = fs::read_dir(output_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+            // Match both report-YYYYMMDD-HHMMSS.md and report-YYYYMMDD-HHMMSS.json
+            if file_name.starts_with("report-") && !file_name.starts_with("report.md")
+                && (file_name.ends_with(".md") || file_name.ends_with(".json"))
+            {
+                if let Ok(metadata) = entry.metadata() {
+                    if let Ok(modified) = metadata.modified() {
+                        report_files.push((path, modified));
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort by modification time (newest first)
+    report_files.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // Remove old files beyond keep_last
+    if report_files.len() > keep_last {
+        for (old_path, _) in &report_files[keep_last..] {
+            let _ = fs::remove_file(old_path);
+        }
+    }
 }
