@@ -125,24 +125,35 @@ async fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, Stri
     Ok((url_input, url))
 }
 
-/// Discovers manifest through multiple methods.
+/// Discovers manifest through multiple methods concurrently.
 async fn discover_manifest(
     client: &Client,
     url: &str,
     html: &str,
 ) -> (Option<ManifestInfo>, bool) {
-    // Try HTML discovery first
-    let mut manifest = discover_manifest_from_html(client, url, html).await.ok();
-    let mut has_manifest = manifest.is_some();
+    // Run both discovery methods concurrently
+    let html_discovery = discover_manifest_from_html(client, url, html);
+    let default_fetch = try_fetch_default_manifest(client, url);
+    
+    // Use tokio::join! to run both concurrently and get results
+    let (html_result, default_result) = tokio::join!(html_discovery, default_fetch);
+    
+    // Track which method succeeded before consuming results
+    let html_succeeded = html_result.is_ok();
+    
+    // Prefer HTML discovery result, fall back to default
+    let manifest = html_result.ok().or_else(|| default_result.ok());
+    let has_manifest = manifest.is_some();
 
-    // Try default /manifest.json path
-    if !has_manifest
-        && let Ok(mi) = try_fetch_default_manifest(client, url).await {
-            manifest = Some(mi);
-            has_manifest = true;
-        }
-
-    debug!("Manifest detected: {}", has_manifest);
+    if has_manifest {
+        debug!(
+            "Manifest detected via {}",
+            if html_succeeded { "HTML discovery" } else { "default path" }
+        );
+    } else {
+        debug!("No manifest detected via either method");
+    }
+    
     (manifest, has_manifest)
 }
 
@@ -526,7 +537,7 @@ async fn install_flow(
 ) -> Result<()> {
     // Phase 1-3: Setup
     let (_url_input, url) = collect_install_inputs(url_opt).await?;
-    let browser = detect_browser()?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
+    let browser = detect_browser().await?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
     eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
     
     let ua = make_user_agent(&browser);
@@ -893,91 +904,139 @@ fn get_xdg_default_browser() -> Option<String> {
     default
 }
 
-/// Creates browser candidates list.
-fn create_browser_candidates() -> Vec<Browser> {
-    vec![
-        Browser {
-            name: "Google Chrome".into(),
-            exe: which::which("google-chrome")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome")),
-            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-        },
-        Browser {
-            name: "Google Chrome (stable)".into(),
-            exe: which::which("google-chrome-stable")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-stable")),
-            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-        },
-        Browser {
-            name: "Google Chrome (beta)".into(),
-            exe: which::which("google-chrome-beta")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-beta")),
-            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-        },
-        Browser {
-            name: "Google Chrome (unstable)".into(),
-            exe: which::which("google-chrome-unstable")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/google-chrome-unstable")),
-            policy_dir: Some(PathBuf::from("/etc/opt/chrome/policies/managed")),
-        },
-        Browser {
-            name: "Chromium".into(),
-            exe: which::which("chromium").unwrap_or_else(|_| PathBuf::from("/usr/bin/chromium")),
-            policy_dir: Some(PathBuf::from("/etc/chromium/policies/managed")),
-        },
-        Browser {
-            name: "Chromium (browser)".into(),
-            exe: which::which("chromium-browser")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/chromium-browser")),
-            policy_dir: Some(PathBuf::from("/etc/chromium/policies/managed")),
-        },
-        Browser {
-            name: "Brave".into(),
-            exe: which::which("brave-browser")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/brave-browser")),
-            policy_dir: Some(PathBuf::from("/etc/brave/policies/managed")),
-        },
-        Browser {
-            name: "Vivaldi".into(),
-            exe: which::which("vivaldi-stable")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/vivaldi-stable")),
-            policy_dir: Some(PathBuf::from("/etc/vivaldi/policies/managed")),
-        },
-        Browser {
-            name: "Microsoft Edge".into(),
-            exe: which::which("microsoft-edge")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/microsoft-edge")),
-            policy_dir: Some(PathBuf::from("/etc/opt/microsoft/edge/policies/managed")),
-        },
-        Browser {
-            name: "Microsoft Edge (msedge)".into(),
-            exe: which::which("msedge").unwrap_or_else(|_| PathBuf::from("/usr/bin/msedge")),
-            policy_dir: Some(PathBuf::from("/etc/opt/edge/policies/managed")),
-        },
-        Browser {
-            name: "Opera".into(),
-            exe: which::which("opera").unwrap_or_else(|_| PathBuf::from("/usr/bin/opera")),
-            policy_dir: Some(PathBuf::from("/etc/opera/policies/managed")),
-        },
-        Browser {
-            name: "Opera (stable)".into(),
-            exe: which::which("opera-stable")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/opera-stable")),
-            policy_dir: Some(PathBuf::from("/etc/opera/policies/managed")),
-        },
-        Browser {
-            name: "Iridium".into(),
-            exe: which::which("iridium-browser")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/iridium-browser")),
-            policy_dir: Some(PathBuf::from("/etc/iridium-browser/policies/managed")),
-        },
-        Browser {
-            name: "Yandex Browser".into(),
-            exe: which::which("yandex-browser")
-                .unwrap_or_else(|_| PathBuf::from("/usr/bin/yandex-browser")),
-            policy_dir: Some(PathBuf::from("/etc/yandex-browser/policies/managed")),
-        },
-    ]
+/// Browser definition for concurrent checking.
+#[derive(Clone)]
+struct BrowserDef {
+    name: &'static str,
+    exe_name: &'static str,
+    fallback_path: &'static str,
+    policy_dir: &'static str,
+}
+
+/// Browser definitions in preference order.
+const BROWSER_DEFINITIONS: &[BrowserDef] = &[
+    BrowserDef {
+        name: "Chromium",
+        exe_name: "chromium",
+        fallback_path: "/usr/bin/chromium",
+        policy_dir: "/etc/chromium/policies/managed",
+    },
+    BrowserDef {
+        name: "Chromium (browser)",
+        exe_name: "chromium-browser",
+        fallback_path: "/usr/bin/chromium-browser",
+        policy_dir: "/etc/chromium/policies/managed",
+    },
+    BrowserDef {
+        name: "Google Chrome",
+        exe_name: "google-chrome",
+        fallback_path: "/usr/bin/google-chrome",
+        policy_dir: "/etc/opt/chrome/policies/managed",
+    },
+    BrowserDef {
+        name: "Google Chrome (stable)",
+        exe_name: "google-chrome-stable",
+        fallback_path: "/usr/bin/google-chrome-stable",
+        policy_dir: "/etc/opt/chrome/policies/managed",
+    },
+    BrowserDef {
+        name: "Google Chrome (beta)",
+        exe_name: "google-chrome-beta",
+        fallback_path: "/usr/bin/google-chrome-beta",
+        policy_dir: "/etc/opt/chrome/policies/managed",
+    },
+    BrowserDef {
+        name: "Google Chrome (unstable)",
+        exe_name: "google-chrome-unstable",
+        fallback_path: "/usr/bin/google-chrome-unstable",
+        policy_dir: "/etc/opt/chrome/policies/managed",
+    },
+    BrowserDef {
+        name: "Brave",
+        exe_name: "brave-browser",
+        fallback_path: "/usr/bin/brave-browser",
+        policy_dir: "/etc/brave/policies/managed",
+    },
+    BrowserDef {
+        name: "Vivaldi",
+        exe_name: "vivaldi-stable",
+        fallback_path: "/usr/bin/vivaldi-stable",
+        policy_dir: "/etc/vivaldi/policies/managed",
+    },
+    BrowserDef {
+        name: "Microsoft Edge",
+        exe_name: "microsoft-edge",
+        fallback_path: "/usr/bin/microsoft-edge",
+        policy_dir: "/etc/opt/microsoft/edge/policies/managed",
+    },
+    BrowserDef {
+        name: "Microsoft Edge (msedge)",
+        exe_name: "msedge",
+        fallback_path: "/usr/bin/msedge",
+        policy_dir: "/etc/opt/edge/policies/managed",
+    },
+    BrowserDef {
+        name: "Opera",
+        exe_name: "opera",
+        fallback_path: "/usr/bin/opera",
+        policy_dir: "/etc/opera/policies/managed",
+    },
+    BrowserDef {
+        name: "Opera (stable)",
+        exe_name: "opera-stable",
+        fallback_path: "/usr/bin/opera-stable",
+        policy_dir: "/etc/opera/policies/managed",
+    },
+    BrowserDef {
+        name: "Iridium",
+        exe_name: "iridium-browser",
+        fallback_path: "/usr/bin/iridium-browser",
+        policy_dir: "/etc/iridium-browser/policies/managed",
+    },
+    BrowserDef {
+        name: "Yandex Browser",
+        exe_name: "yandex-browser",
+        fallback_path: "/usr/bin/yandex-browser",
+        policy_dir: "/etc/yandex-browser/policies/managed",
+    },
+];
+
+/// Checks a single browser definition.
+fn check_browser(def: &BrowserDef) -> Option<Browser> {
+    let exe = which::which(def.exe_name)
+        .unwrap_or_else(|_| PathBuf::from(def.fallback_path));
+    
+    if exe.exists() {
+        Some(Browser {
+            name: def.name.to_string(),
+            exe,
+            policy_dir: Some(PathBuf::from(def.policy_dir)),
+        })
+    } else {
+        None
+    }
+}
+
+/// Creates browser candidates list concurrently.
+async fn create_browser_candidates() -> Vec<Browser> {
+    // Spawn all browser checks concurrently
+    let handles: Vec<_> = BROWSER_DEFINITIONS
+        .iter()
+        .map(|def| {
+            let def = def.clone();
+            tokio::task::spawn_blocking(move || check_browser(&def))
+        })
+        .collect();
+    
+    // Collect results (order is preserved from input)
+    let mut candidates = Vec::new();
+    for handle in handles {
+        if let Ok(Some(browser)) = handle.await {
+            candidates.push(browser);
+        }
+    }
+    
+    candidates
 }
 
 /// Selects browser based on xdg default preference.
@@ -1028,21 +1087,20 @@ fn select_by_preference(candidates: &[Browser]) -> Option<Browser> {
     candidates.first().cloned()
 }
 
-fn detect_browser() -> Result<Option<Browser>> {
+async fn detect_browser() -> Result<Option<Browser>> {
     let default = get_xdg_default_browser();
-    let mut candidates = create_browser_candidates();
-
-    candidates.retain(|b| b.exe.exists());
+    let candidates = create_browser_candidates().await;
 
     if candidates.is_empty() {
         return Ok(None);
     }
 
     // Try to match xdg default browser
-    if let Some(def) = default
-        && let Some(browser) = select_by_xdg_default(&candidates, &def) {
+    if let Some(def) = default {
+        if let Some(browser) = select_by_xdg_default(&candidates, &def) {
             return Ok(Some(browser));
         }
+    }
 
     // Fall back to preference order
     Ok(select_by_preference(&candidates))
@@ -1221,26 +1279,41 @@ async fn fallback_desktop_search(
     expected_app_id: Option<&str>,
     start_time: SystemTime,
 ) -> Option<PathBuf> {
-    let mut paths = vec![];
-
+    use futures::stream::{self, StreamExt};
+    use crate::infra::SystemLimits;
+    
+    // Collect all desktop files from all directories first
+    let mut all_paths = vec![];
     for dir in app_dirs {
         if let Ok(mut entries) = fs::read_dir(dir).await {
             while let Ok(Some(e)) = entries.next_entry().await {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
-                    continue;
-                }
-                if let Ok(txt) = fs::read_to_string(&p).await {
-                    let (_, _, _, _, ok) = desktop_file_matches(&txt, app_name, url, expected_app_id);
-                    if ok {
-                        paths.push(p);
-                    }
+                if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
+                    all_paths.push(p);
                 }
             }
         }
     }
+    
+    // Process files concurrently
+    let concurrency = SystemLimits::recommended_io_concurrency().min(all_paths.len().max(1));
+    
+    let results: Vec<_> = stream::iter(all_paths)
+        .map(|p| async move {
+            if let Ok(txt) = fs::read_to_string(&p).await {
+                let (_, _, _, _, ok) = desktop_file_matches(&txt, app_name, url, expected_app_id);
+                if ok {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|r| async { r })
+        .collect()
+        .await;
 
-    pick_best_candidate(&paths, start_time).await.inspect(|best| {
+    pick_best_candidate(&results, start_time).await.inspect(|best| {
         debug!("Fallback picked candidate: {}", best.display());
     })
 }
