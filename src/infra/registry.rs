@@ -42,7 +42,7 @@ pub async fn save_entry(entry: AppEntry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AppEntry, AppKind, Browser};
+    use crate::domain::{AppEntry, AppKind};
 
     #[test]
     fn test_registry_path_returns_valid_path() {

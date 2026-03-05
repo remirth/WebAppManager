@@ -1,11 +1,23 @@
-//! HTTP client operations for the web_app_opener application.
+//! HTTP client operations for the `web_app_opener` application.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use dashmap::DashMap;
 use eyre::{Result, WrapErr};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::domain::Browser;
 use tracing::debug;
+
+/// Global cache for browser versions to avoid repeated process spawns.
+static VERSION_CACHE: OnceLock<DashMap<PathBuf, String>> = OnceLock::new();
+
+/// Get or initialize the version cache.
+fn get_version_cache() -> &'static DashMap<PathBuf, String> {
+    VERSION_CACHE.get_or_init(DashMap::new)
+}
 
 /// Creates an HTTP client with the given user agent.
 pub fn http_client(ua: &str) -> Client {
@@ -19,36 +31,61 @@ pub fn http_client(ua: &str) -> Client {
 }
 
 /// Creates a user agent string for the given browser.
-pub fn make_user_agent(browser: &Browser) -> String {
-    // Try to extract version from '<name> <version>' output
-    let output = std::process::Command::new(&browser.exe)
-        .arg("--version")
-        .output()
-        .ok();
-    let ver = output
-        .as_ref()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).to_string())
-            } else {
-                None
-            }
-        })
-        .and_then(|s| {
-            s.split_whitespace()
-                .find(|t| {
-                    t.chars()
-                        .next()
-                        .map(|c| c.is_ascii_digit())
-                        .unwrap_or(false)
-                })
-                .map(|t| t.to_string())
-        })
-        .unwrap_or_else(|| "121.0.0.0".to_string());
+/// Now async to avoid blocking the runtime during process execution.
+/// Uses caching to avoid repeated version lookups.
+pub async fn make_user_agent(browser: &Browser) -> String {
+    let exe = browser.exe.clone();
+    let cache = get_version_cache();
+    
+    // Check cache first
+    if let Some(cached) = cache.get(&exe) {
+        let cached_version = cached.value().clone();
+        drop(cached);
+        debug!("Using cached browser version for {}", browser.name);
+        return format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{cached_version} Safari/537.36"
+        );
+    }
+    
+    // Clone exe for caching later
+    let exe_for_cache = exe.clone();
+    
+    // Spawn the process execution in a blocking thread
+    let version_result = tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new(&exe)
+            .arg("--version")
+            .output()
+            .ok();
+        
+        output
+            .as_ref()
+            .and_then(|o| {
+                if o.status.success() {
+                    Some(String::from_utf8_lossy(&o.stdout).to_string())
+                } else {
+                    None
+                }
+            })
+            .and_then(|s| {
+                s.split_whitespace()
+                    .find(|t| {
+                        t.chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit())
+                    })
+                    .map(std::string::ToString::to_string)
+            })
+    }).await.ok().flatten();
+    
+    let ver = version_result.unwrap_or_else(|| "121.0.0.0".to_string());
+    
+    // Cache the version for future use
+    cache.insert(exe_for_cache, ver.clone());
+    debug!("Cached browser version for {}", browser.name);
+    
     // Build a Chromium UA
     format!(
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
-        ver
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
     )
 }
 
@@ -69,7 +106,7 @@ pub async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
                 } else {
                     parts[0].to_string()
                 };
-                Some(format!("{},en;q=0.9", tag))
+                Some(format!("{tag},en;q=0.9"))
             }
         })
         .unwrap_or_else(|| "en-US,en;q=0.9".to_string());
@@ -117,7 +154,7 @@ fn extract_icon_result_link(html: &str) -> Result<String> {
     doc.select(&selector)
         .next()
         .and_then(|el| el.value().attr("href"))
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .ok_or_else(|| eyre::eyre!("No icons found on dashboardicons.com"))
 }
 
@@ -131,7 +168,7 @@ fn extract_png_url(html: &str) -> Result<String> {
     doc.select(&selector)
         .next()
         .and_then(|el| el.value().attr("src"))
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .ok_or_else(|| eyre::eyre!("No PNG icon found"))
 }
 
@@ -140,7 +177,7 @@ fn make_absolute_url(url: &str) -> String {
     if url.starts_with("http") {
         url.to_string()
     } else {
-        format!("https://dashboardicons.com{}", url)
+        format!("https://dashboardicons.com{url}")
     }
 }
 
@@ -157,7 +194,7 @@ pub async fn fetch_dashboard_icon(client: &Client, app_name: &str) -> Result<Str
     let result_link = extract_icon_result_link(&search_html)?;
 
     // Fetch icon page
-    let icon_page_url = format!("https://dashboardicons.com{}", result_link);
+    let icon_page_url = format!("https://dashboardicons.com{result_link}");
     tracing::debug!("Fetching icon page: {}", icon_page_url);
 
     let icon_page_html = client.get(&icon_page_url).send().await?.text().await?;

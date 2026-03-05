@@ -1,4 +1,4 @@
-//! Filesystem operations for the web_app_opener application.
+//! Filesystem operations for the `web_app_opener` application.
 
 use std::path::PathBuf;
 

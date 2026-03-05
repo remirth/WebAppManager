@@ -6,11 +6,11 @@ use eyre::Result;
 use scraper::{Html, Selector};
 
 /// Normalizes a URL by adding https:// if no scheme is present.
-pub fn normalize_url(input: &str) -> Result<String> {
+pub fn normalize_url(input: &str) -> String {
     if input.starts_with("http://") || input.starts_with("https://") {
-        Ok(input.to_string())
+        input.to_string()
     } else {
-        Ok(format!("https://{}", input))
+        format!("https://{input}")
     }
 }
 
@@ -24,7 +24,7 @@ pub fn sanitize_name(name: &str) -> String {
     s
 }
 
-/// Merges a URL into WebAppInstallForceList policy JSON.
+/// Merges a URL into `WebAppInstallForceList` policy JSON.
 pub fn upsert_force_list_policy(
     existing_json: Option<&str>,
     url: &str,
@@ -39,8 +39,7 @@ pub fn upsert_force_list_policy(
     // Ensure array exists
     if !root
         .get("WebAppInstallForceList")
-        .map(|v| v.is_array())
-        .unwrap_or(false)
+        .is_some_and(serde_json::Value::is_array)
     {
         root["WebAppInstallForceList"] = serde_json::json!([]);
     }
@@ -118,18 +117,18 @@ fn check_name_field(txt: &str, app_name: &str, url: &str) -> (bool, bool) {
     (name_ok, name_contains_url)
 }
 
-/// Checks for app_id match in Exec or StartupWMClass.
+/// Checks for `app_id` match in Exec or `StartupWMClass`.
 fn check_app_id_match(
     exec_line: Option<&str>,
     startup_wm_class: Option<&str>,
     expected_id: &str,
 ) -> bool {
     // Check in Exec line for --app-id=expected_id
-    if let Some(exec) = exec_line && exec.contains(&format!("--app-id={}", expected_id)) {
+    if let Some(exec) = exec_line && exec.contains(&format!("--app-id={expected_id}")) {
         return true;
     }
     // Check in StartupWMClass for crx_expected_id
-    if let Some(wm_class) = startup_wm_class && wm_class == format!("crx_{}", expected_id) {
+    if let Some(wm_class) = startup_wm_class && wm_class == format!("crx_{expected_id}") {
         return true;
     }
     false
@@ -137,17 +136,17 @@ fn check_app_id_match(
 
 /// Checks if the exec line indicates a managed PWA.
 fn has_managed_pwa_marker(exec_line: Option<&str>) -> bool {
-    exec_line.map(|e| e.contains("--app-id=")).unwrap_or(false)
+    exec_line.is_some_and(|e| e.contains("--app-id="))
 }
 
 /// Checks if the exec line uses the default profile.
 fn has_bad_profile(exec_line: Option<&str>) -> bool {
-    exec_line.map(|e| e.contains("--profile-directory=Default")).unwrap_or(false)
+    exec_line.is_some_and(|e| e.contains("--profile-directory=Default"))
 }
 
-/// Checks if a desktop file matches expected app name, URL, and optional app_id.
+/// Checks if a desktop file matches expected app name, URL, and optional `app_id`.
 ///
-/// Returns a tuple: (name_ok, matched_url, matched_appid, matched_expected_app_id, overall_ok)
+/// Returns a tuple: (`name_ok`, `matched_url`, `matched_appid`, `matched_expected_app_id`, `overall_ok`)
 pub fn desktop_file_matches(
     txt: &str,
     app_name: &str,
@@ -168,8 +167,7 @@ pub fn desktop_file_matches(
 
     // Check for expected app_id if provided
     let matched_expected_app_id = expected_app_id
-        .map(|id| check_app_id_match(exec_line.as_deref(), startup_wm_class.as_deref(), id))
-        .unwrap_or(false);
+        .is_some_and(|id| check_app_id_match(exec_line.as_deref(), startup_wm_class.as_deref(), id));
 
     // Overall acceptance criteria
     let overall_ok = (name_ok || name_contains_url || matched_expected_app_id)
@@ -179,18 +177,21 @@ pub fn desktop_file_matches(
     (name_ok, matched_url, matched_appid, matched_expected_app_id, overall_ok)
 }
 
-/// Extracts a title from HTML content.
-pub fn guess_title_from_html(html: &str) -> Option<String> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse("title").ok()?;
-    let title = doc
-        .select(&sel)
-        .next()?
-        .text()
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if title.is_empty() { None } else { Some(title) }
+/// Extracts a title from HTML content asynchronously.
+/// Uses `spawn_blocking` to avoid blocking the async runtime during HTML parsing.
+pub async fn guess_title_from_html(html: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let doc = Html::parse_document(&html);
+        let sel = Selector::parse("title").ok()?;
+        let title = doc
+            .select(&sel)
+            .next()?
+            .text()
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if title.is_empty() { None } else { Some(title) }
+    }).await.ok().flatten()
 }
 
 /// Checks if a desktop filename matches Chrome/Chromium PWA patterns.
@@ -204,7 +205,7 @@ pub fn is_pwa_desktop_filename(filename: &str) -> bool {
     })
 }
 
-/// Determines the AppKind based on an exec command.
+/// Determines the `AppKind` based on an exec command.
 pub fn infer_kind_from_exec(exec: &str) -> super::AppKind {
     if exec.contains("--app-id=") {
         super::AppKind::ManagedPwa
@@ -220,7 +221,7 @@ mod tests {
     #[test]
     fn test_normalize_url_with_https() {
         assert_eq!(
-            normalize_url("https://example.com").unwrap(),
+            normalize_url("https://example.com"),
             "https://example.com"
         );
     }
@@ -228,7 +229,7 @@ mod tests {
     #[test]
     fn test_normalize_url_with_http() {
         assert_eq!(
-            normalize_url("http://example.com").unwrap(),
+            normalize_url("http://example.com"),
             "http://example.com"
         );
     }
@@ -236,7 +237,7 @@ mod tests {
     #[test]
     fn test_normalize_url_without_scheme() {
         assert_eq!(
-            normalize_url("example.com").unwrap(),
+            normalize_url("example.com"),
             "https://example.com"
         );
     }
@@ -254,16 +255,16 @@ mod tests {
         assert_eq!(sanitize_name(""), "app");
     }
 
-    #[test]
-    fn test_guess_title_from_html() {
-        let html = "<html><head><title>My Website</title></head><body></body></html>";
-        assert_eq!(guess_title_from_html(html), Some("My Website".to_string()));
+    #[tokio::test]
+    async fn test_guess_title_from_html() {
+        let html = "<html><head><title>My Website</title></head><body></body></html>".to_string();
+        assert_eq!(guess_title_from_html(html).await, Some("My Website".to_string()));
     }
 
-    #[test]
-    fn test_guess_title_from_html_no_title() {
-        let html = "<html><head></head><body></body></html>";
-        assert_eq!(guess_title_from_html(html), None);
+    #[tokio::test]
+    async fn test_guess_title_from_html_no_title() {
+        let html = "<html><head></head><body></body></html>".to_string();
+        assert_eq!(guess_title_from_html(html).await, None);
     }
 
     #[test]

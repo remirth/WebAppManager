@@ -1,9 +1,10 @@
 //! Build script with quality gate checks.
 //!
 //! Runs rust-code-analysis-cli to check code quality metrics and generates
-//! reports in target/metrics/. Set WAO_QUALITY_GATE=1 to enable.
+//! reports in target/metrics/. Set `WAO_QUALITY_GATE=1` to enable.
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -135,7 +136,7 @@ fn main() {
             println!("cargo:warning=rust-code-analysis-cli returned non-zero status");
         }
         Err(e) => {
-            println!("cargo:warning=Failed to run rust-code-analysis-cli: {}", e);
+            println!("cargo:warning=Failed to run rust-code-analysis-cli: {e}");
             println!("cargo:warning=Please install: cargo install rust-code-analysis-cli");
         }
     }
@@ -190,7 +191,7 @@ fn find_json_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
 
         if path.is_dir() {
             files.extend(find_json_files(&path)?);
-        } else if path.extension().map(|e| e == "json").unwrap_or(false) {
+        } else if path.extension().is_some_and(|e| e == "json") {
             files.push(path);
         }
     }
@@ -216,7 +217,15 @@ fn parse_metrics_file(content: &str, _file_path: &Path) -> Option<FileMetrics> {
     if let Some(metrics) = data.get("metrics")
         && let Some(loc) = metrics.get("loc")
     {
-        file_metrics.total_lines = loc.get("sloc").and_then(|v| v.as_f64()).map(|v| v as usize);
+        file_metrics.total_lines = loc.get("sloc").and_then(serde_json::Value::as_f64).and_then(|v| {
+            // SAFETY: Line counts from rust-code-analysis should always be reasonable
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            if (0.0..=1_000_000_000.0).contains(&v) {
+                Some(v as usize)
+            } else {
+                None
+            }
+        });
     }
 
     if let Some(spaces) = data.get("spaces").and_then(|s| s.as_array()) {
@@ -246,15 +255,24 @@ fn parse_space_metrics(space: &serde_json::Value) -> Option<SpaceMetrics> {
         metrics
             .get(key)
             .and_then(|m| m.get("sum"))
-            .and_then(|v| v.as_f64())
+            .and_then(serde_json::Value::as_f64)
     };
 
+    let line_count = get_metric_sum("loc").and_then(|v| {
+        // SAFETY: Line counts from rust-code-analysis should always be reasonable
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        if (0.0..=1_000_000_000.0).contains(&v) {
+            Some(v as usize)
+        } else {
+            None
+        }
+    });
     Some(SpaceMetrics {
         name,
         cyclomatic: get_metric_sum("cyclomatic"),
         cognitive: get_metric_sum("cognitive"),
         nargs: get_metric_sum("nargs"),
-        line_count: get_metric_sum("loc").map(|v| v as usize),
+        line_count,
     })
 }
 
@@ -330,12 +348,13 @@ fn check_space_quality(space_metrics: &SpaceMetrics, file_metrics: &mut FileMetr
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
     let mut md = String::new();
 
     // Header
     md.push_str("# WebAppOpener Quality Gate Report\n\n");
-    md.push_str(&format!("**Generated:** {}\n\n", report.timestamp));
+    let _ = write!(md, "**Generated:** {}\n\n", report.timestamp);
 
     // Status
     if report.passed {
@@ -350,12 +369,9 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
 
     // Summary
     md.push_str("## Summary\n\n");
-    md.push_str(&format!("- Files analyzed: {}\n", report.files.len()));
-    md.push_str(&format!(
-        "- Total violations: {}\n",
-        report.total_violations
-    ));
-    md.push_str(&format!("- Total warnings: {}\n", report.total_warnings));
+    let _ = writeln!(md, "- Files analyzed: {}", report.files.len());
+    let _ = writeln!(md, "- Total violations: {}", report.total_violations);
+    let _ = writeln!(md, "- Total warnings: {}", report.total_warnings);
     md.push('\n');
 
     // File details
@@ -363,19 +379,20 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
 
     for file in &report.files {
         let file_name = file.file_path.display();
-        md.push_str(&format!("### {}\n\n", file_name));
+        let _ = writeln!(md, "### {file_name}");
+        md.push('\n');
 
         // Get total lines from file-level metrics
         let total_lines = file.total_lines.unwrap_or(0);
 
-        md.push_str(&format!("- Lines of code: {}\n", total_lines));
-        md.push_str(&format!("- Functions: {}\n", file.spaces.len()));
+        let _ = writeln!(md, "- Lines of code: {total_lines}");
+        let _ = writeln!(md, "- Functions: {}", file.spaces.len());
 
         if file.violation_count > 0 {
-            md.push_str(&format!("- Violations: {}\n", file.violation_count));
+            let _ = writeln!(md, "- Violations: {}", file.violation_count);
         }
         if file.warning_count > 0 {
-            md.push_str(&format!("- Warnings: {}\n", file.warning_count));
+            let _ = writeln!(md, "- Warnings: {}", file.warning_count);
         }
 
         md.push('\n');
@@ -392,10 +409,11 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
                 } else {
                     "WARNING"
                 };
-                md.push_str(&format!(
-                    "| `{}` | {} | {:.1} | {:.1} | {} |\n",
+                let _ = writeln!(
+                    md,
+                    "| `{}` | {} | {:.1} | {:.1} | {} |",
                     space_name, issue.metric_type, issue.value, issue.threshold, status
-                ));
+                );
             }
 
             md.push('\n');
@@ -410,10 +428,11 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
             for (space_name, issue) in &file.issues {
                 if issue.is_violation {
                     let file_name = file.file_path.display();
-                    md.push_str(&format!(
-                        "- `{}::{}`: {} = {:.1} > {:.1}\n",
+                    let _ = writeln!(
+                        md,
+                        "- `{}::{}`: {} = {:.1} > {:.1}",
                         file_name, space_name, issue.metric_type, issue.value, issue.threshold
-                    ));
+                    );
                 }
             }
         }
@@ -429,10 +448,11 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
             for (space_name, issue) in &file.issues {
                 if !issue.is_violation {
                     let file_name = file.file_path.display();
-                    md.push_str(&format!(
-                        "- `{}::{}`: {} = {:.1} > {:.1}\n",
+                    let _ = writeln!(
+                        md,
+                        "- `{}::{}`: {} = {:.1} > {:.1}",
                         file_name, space_name, issue.metric_type, issue.value, issue.threshold
-                    ));
+                    );
                 }
             }
         }
@@ -442,22 +462,25 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
 
     // Thresholds
     md.push_str("## Thresholds\n\n");
-    md.push_str(&format!(
-        "- Cyclomatic complexity: {} (warning: {})\n",
+    let _ = writeln!(
+        md,
+        "- Cyclomatic complexity: {} (warning: {})",
         THRESHOLDS.cyclomatic_max, THRESHOLDS.cyclomatic_warning
-    ));
-    md.push_str(&format!(
-        "- Cognitive complexity: {} (warning: {})\n",
+    );
+    let _ = writeln!(
+        md,
+        "- Cognitive complexity: {} (warning: {})",
         THRESHOLDS.cognitive_max, THRESHOLDS.cognitive_warning
-    ));
-    md.push_str(&format!(
-        "- Number of arguments: {}\n",
+    );
+    let _ = writeln!(
+        md,
+        "- Number of arguments: {}",
         THRESHOLDS.nargs_max
-    ));
+    );
 
     // Generate timestamped filename: report-YYYYMMDD-HHMMSS.md
     let timestamp_compact = current_timestamp_compact();
-    let timestamped_path = output_dir.join(format!("report-{}.md", timestamp_compact));
+    let timestamped_path = output_dir.join(format!("report-{timestamp_compact}.md"));
     fs::write(&timestamped_path, md).expect("Failed to write timestamped markdown report");
 
     // Create/update symlink to latest report
@@ -527,7 +550,7 @@ fn generate_json_output(report: &QualityReport, output_dir: &Path) {
 
     // Generate timestamped JSON filename: report-YYYYMMDD-HHMMSS.json
     let timestamp_compact = current_timestamp_compact();
-    let timestamped_path = output_dir.join(format!("report-{}.json", timestamp_compact));
+    let timestamped_path = output_dir.join(format!("report-{timestamp_compact}.json"));
     fs::write(&timestamped_path, serde_json::to_string_pretty(&output).unwrap())
         .expect("Failed to write timestamped JSON output");
 
@@ -552,10 +575,10 @@ fn current_timestamp_compact() -> String {
 
     let now = SystemTime::now();
     let since_epoch = now.duration_since(UNIX_EPOCH).expect("Time went backwards");
-    let secs = since_epoch.as_secs();
+    let secs: i64 = since_epoch.as_secs().try_into().expect("Timestamp too large");
 
     // Format as YYYYMMDD-HHMMSS for compact filenames
-    let datetime = chrono::DateTime::from_timestamp(secs as i64, 0).expect("Invalid timestamp");
+    let datetime = chrono::DateTime::from_timestamp(secs, 0).expect("Invalid timestamp");
 
     datetime.format("%Y%m%d-%H%M%S").to_string()
 }
@@ -565,10 +588,10 @@ fn current_timestamp() -> String {
 
     let now = SystemTime::now();
     let since_epoch = now.duration_since(UNIX_EPOCH).expect("Time went backwards");
-    let secs = since_epoch.as_secs();
+    let secs: i64 = since_epoch.as_secs().try_into().expect("Timestamp too large");
 
     // Format as YYYY-MM-DD HH:MM:SS
-    let datetime = chrono::DateTime::from_timestamp(secs as i64, 0).expect("Invalid timestamp");
+    let datetime = chrono::DateTime::from_timestamp(secs, 0).expect("Invalid timestamp");
 
     datetime.format("%Y-%m-%d %H:%M:%S").to_string()
 }
@@ -584,8 +607,11 @@ fn cleanup_old_reports(output_dir: &Path, keep_last: usize) {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
             // Match both report-YYYYMMDD-HHMMSS.md and report-YYYYMMDD-HHMMSS.json
+            let ext_matches = path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("json"));
             if file_name.starts_with("report-") && !file_name.starts_with("report.md")
-                && (file_name.ends_with(".md") || file_name.ends_with(".json"))
+                && ext_matches
                 && let Ok(metadata) = entry.metadata()
                     && let Ok(modified) = metadata.modified() {
                         report_files.push((path, modified));

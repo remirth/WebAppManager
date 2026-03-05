@@ -1,6 +1,6 @@
 //! Registry types for tracking installed web applications.
 //!
-//! This module defines the AppEntry and Registry structs
+//! This module defines the `AppEntry` and Registry structs
 //! used to persist information about installed applications.
 
 use std::collections::BTreeMap;
