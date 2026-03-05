@@ -14,6 +14,7 @@ pub mod filesystem;
 pub mod http;
 pub mod policy;
 pub mod registry;
+pub mod registry_cache;
 pub mod system_limits;
 
 // Re-export commonly used functions

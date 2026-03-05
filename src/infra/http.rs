@@ -1,11 +1,23 @@
 //! HTTP client operations for the web_app_opener application.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use dashmap::DashMap;
 use eyre::{Result, WrapErr};
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::domain::Browser;
 use tracing::debug;
+
+/// Global cache for browser versions to avoid repeated process spawns.
+static VERSION_CACHE: OnceLock<DashMap<PathBuf, String>> = OnceLock::new();
+
+/// Get or initialize the version cache.
+fn get_version_cache() -> &'static DashMap<PathBuf, String> {
+    VERSION_CACHE.get_or_init(DashMap::new)
+}
 
 /// Creates an HTTP client with the given user agent.
 pub fn http_client(ua: &str) -> Client {
@@ -20,8 +32,24 @@ pub fn http_client(ua: &str) -> Client {
 
 /// Creates a user agent string for the given browser.
 /// Now async to avoid blocking the runtime during process execution.
+/// Uses caching to avoid repeated version lookups.
 pub async fn make_user_agent(browser: &Browser) -> String {
     let exe = browser.exe.clone();
+    let cache = get_version_cache();
+    
+    // Check cache first
+    if let Some(cached) = cache.get(&exe) {
+        let cached_version = cached.value().clone();
+        drop(cached);
+        debug!("Using cached browser version for {}", browser.name);
+        return format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
+            cached_version
+        );
+    }
+    
+    // Clone exe for caching later
+    let exe_for_cache = exe.clone();
     
     // Spawn the process execution in a blocking thread
     let version_result = tokio::task::spawn_blocking(move || {
@@ -52,6 +80,10 @@ pub async fn make_user_agent(browser: &Browser) -> String {
     }).await.ok().flatten();
     
     let ver = version_result.unwrap_or_else(|| "121.0.0.0".to_string());
+    
+    // Cache the version for future use
+    cache.insert(exe_for_cache, ver.clone());
+    debug!("Cached browser version for {}", browser.name);
     
     // Build a Chromium UA
     format!(
