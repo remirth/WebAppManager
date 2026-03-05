@@ -1763,6 +1763,26 @@ fn policy_dir_for_browser_name(name: &str) -> Option<PathBuf> {
     }
 }
 
+// Process a single policy file to remove URL
+async fn process_policy_file(p: PathBuf, url: &str) -> Option<usize> {
+    let txt = fs::read_to_string(&p).await.ok()?;
+    let mut v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    
+    let arr = v.get_mut("WebAppInstallForceList")?.as_array_mut()?;
+    
+    let before = arr.len();
+    arr.retain(|item| item.get("url").and_then(|x| x.as_str()) != Some(url));
+    
+    if arr.len() == before {
+        return Some(0usize); // No changes
+    }
+    
+    // Write updated content
+    let content = serde_json::to_string_pretty(&v).ok()?;
+    fs::write(&p, content).await.ok()?;
+    Some(1usize)
+}
+
 // Remove the given URL from all policy JSON files inside dir; returns number of files changed
 async fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
     use futures::stream::{self, StreamExt};
@@ -1782,26 +1802,7 @@ async fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
     let concurrency = SystemLimits::recommended_io_concurrency().min(paths.len().max(1));
     
     let results: Vec<_> = stream::iter(paths)
-        .map(|p| async move {
-            let txt = fs::read_to_string(&p).await.ok()?;
-            let mut v: serde_json::Value = serde_json::from_str(&txt).ok()?;
-            
-            let modified = if let Some(arr) = v
-                .get_mut("WebAppInstallForceList")
-                .and_then(|x| x.as_array_mut())
-            {
-                let before = arr.len();
-                arr.retain(|item| item.get("url").and_then(|x| x.as_str()) != Some(url));
-                if arr.len() != before {
-                    if let Ok(content) = serde_json::to_string_pretty(&v) {
-                        if fs::write(&p, content).await.is_ok() {
-                            return Some(1usize);
-                        }
-                    }
-                }
-            }
-            Some(0usize)
-        })
+        .map(|p| process_policy_file(p, url))
         .buffer_unordered(concurrency)
         .filter_map(|r| async move { r })
         .collect()
