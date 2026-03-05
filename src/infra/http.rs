@@ -19,32 +19,40 @@ pub fn http_client(ua: &str) -> Client {
 }
 
 /// Creates a user agent string for the given browser.
-pub fn make_user_agent(browser: &Browser) -> String {
-    // Try to extract version from '<name> <version>' output
-    let output = std::process::Command::new(&browser.exe)
-        .arg("--version")
-        .output()
-        .ok();
-    let ver = output
-        .as_ref()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).to_string())
-            } else {
-                None
-            }
-        })
-        .and_then(|s| {
-            s.split_whitespace()
-                .find(|t| {
-                    t.chars()
-                        .next()
-                        .map(|c| c.is_ascii_digit())
-                        .unwrap_or(false)
-                })
-                .map(|t| t.to_string())
-        })
-        .unwrap_or_else(|| "121.0.0.0".to_string());
+/// Now async to avoid blocking the runtime during process execution.
+pub async fn make_user_agent(browser: &Browser) -> String {
+    let exe = browser.exe.clone();
+    
+    // Spawn the process execution in a blocking thread
+    let version_result = tokio::task::spawn_blocking(move || {
+        let output = std::process::Command::new(&exe)
+            .arg("--version")
+            .output()
+            .ok();
+        
+        output
+            .as_ref()
+            .and_then(|o| {
+                if o.status.success() {
+                    Some(String::from_utf8_lossy(&o.stdout).to_string())
+                } else {
+                    None
+                }
+            })
+            .and_then(|s| {
+                s.split_whitespace()
+                    .find(|t| {
+                        t.chars()
+                            .next()
+                            .map(|c| c.is_ascii_digit())
+                            .unwrap_or(false)
+                    })
+                    .map(|t| t.to_string())
+            })
+    }).await.ok().flatten();
+    
+    let ver = version_result.unwrap_or_else(|| "121.0.0.0".to_string());
+    
     // Build a Chromium UA
     format!(
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",

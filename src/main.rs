@@ -540,7 +540,7 @@ async fn install_flow(
     let browser = detect_browser().await?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
     eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
     
-    let ua = make_user_agent(&browser);
+    let ua = make_user_agent(&browser).await;
     let client = http_client(&ua);
     let html = fetch_install_html(&client, &url).await;
 
@@ -1653,27 +1653,52 @@ async fn extract_exec_from_desktop(path: &Path) -> Result<String> {
 }
 
 // Scan all application dirs for an existing matching desktop entry for this app.
+// Now uses concurrent file processing for better performance.
 async fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Option<PathBuf> {
-    let mut cands: Vec<DesktopCandidate> = vec![];
+    use futures::stream::{self, StreamExt};
+    use crate::infra::SystemLimits;
+    
+    // Collect all desktop file paths first
+    let mut all_paths = Vec::new();
     for dir in application_dirs() {
         if let Ok(mut entries) = fs::read_dir(&dir).await {
             while let Ok(Some(e)) = entries.next_entry().await {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("desktop")
-                    && let (Ok(txt), Ok(meta)) =
-                        (fs::read_to_string(&p).await, fs::metadata(&p).await)
-                    && let Ok(mt) = meta.modified()
-                {
-                    cands.push(DesktopCandidate {
+                if p.extension().and_then(|s| s.to_str()) == Some("desktop") {
+                    all_paths.push(p);
+                }
+            }
+        }
+    }
+    
+    // Process files concurrently
+    let concurrency = SystemLimits::recommended_io_concurrency().min(all_paths.len().max(1));
+    
+    let candidates: Vec<DesktopCandidate> = stream::iter(all_paths)
+        .map(|p| async move {
+            // Read file content and metadata concurrently
+            let (txt_result, meta_result) = tokio::join!(
+                fs::read_to_string(&p),
+                fs::metadata(&p)
+            );
+            
+            if let (Ok(txt), Ok(meta)) = (txt_result, meta_result) {
+                if let Ok(mt) = meta.modified() {
+                    return Some(DesktopCandidate {
                         path: p,
                         text: txt,
                         modified: mt,
                     });
                 }
             }
-        }
-    }
-    let sel = select_desktop_entry(&cands, expected_name, expected_url, SystemTime::UNIX_EPOCH)?;
+            None
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|r| async { r })
+        .collect()
+        .await;
+    
+    let sel = select_desktop_entry(&candidates, expected_name, expected_url, SystemTime::UNIX_EPOCH)?;
     Some(sel.path.clone())
 }
 
