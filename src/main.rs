@@ -2155,8 +2155,14 @@ mod tests {
 
     #[tokio::test]
     async fn finalize_picks_new_desktop_with_exact_name() -> Result<()> {
-        // Create temp dir for mock applications
-        let base_tmp = std::env::temp_dir().join(format!("wao-test-{}", std::process::id()));
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Create unique temp dir for mock applications
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_tmp = std::env::temp_dir().join(format!("wao-test-{}", timestamp));
         let apps_dir = base_tmp.join("applications");
         fs::create_dir_all(&apps_dir).await?;
 
@@ -2197,6 +2203,9 @@ mod tests {
         }
         let best = pick_best_candidate(&cands, start_time).await.expect("best");
         assert_eq!(best, new_path);
+
+        // Cleanup
+        let _ = fs::remove_dir_all(&base_tmp).await;
         Ok(())
     }
 
@@ -2295,6 +2304,8 @@ StartupWMClass=crx_ihehdnlfgnppcchlalnajnnkhcaalgij
 
     #[tokio::test]
     async fn patch_desktop_file_preserves_actions() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         // Test that patching only changes the Name field and preserves Actions
         let txt = r#"[Desktop Entry]
 Name=Original Name
@@ -2309,7 +2320,11 @@ Exec=/usr/bin/chromium --app-id=test --action=1
 Name=Action Two
 Exec=/usr/bin/chromium --app-id=test --action=2
 "#;
-        let temp_dir = std::env::temp_dir().join(format!("wao-patch-test-{}", std::process::id()));
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("wao-patch-test-{}", timestamp));
         fs::create_dir_all(&temp_dir).await?;
         let desktop_path = temp_dir.join("test.desktop");
         fs::write(&desktop_path, txt).await?;
