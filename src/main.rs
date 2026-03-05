@@ -1601,6 +1601,14 @@ async fn prompt_manual_install_options(
 ) -> Result<Option<AppEntry>> {
     eprintln!("\nNo PWA installation detected.");
 
+    // Start fetching icon in the background while showing prompt
+    // This overlaps network I/O with user interaction time
+    let client_clone = client.clone();
+    let app_name_clone = app_name.to_string();
+    let icon_fetch_future = tokio::spawn(async move {
+        fetch_dashboard_icon(&client_clone, &app_name_clone).await.ok()
+    });
+
     let options = vec![
         "Install as --app link instead",
         "Retry manual installation",
@@ -1613,8 +1621,8 @@ async fn prompt_manual_install_options(
         "Install as --app link instead" => {
             eprintln!("Creating per-user --app desktop entry...");
 
-            // Try to fetch icon from dashboardicons.com in the background
-            let suggested_icon = fetch_dashboard_icon(client, app_name).await.ok();
+            // Await the icon fetch (likely already complete from background task)
+            let suggested_icon = icon_fetch_future.await.ok().flatten();
 
             let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
                 .with_initial_value(&suggested_icon.unwrap_or_default())
@@ -1706,36 +1714,42 @@ async fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Optio
 }
 
 // Look for duplicate WebAppInstallForceList entries pointing to the same URL in policy dir
+// Now processes policy files concurrently for better performance.
 async fn find_policy_duplicates(dir: &Path, url: &str) -> Result<Vec<(PathBuf, usize)>> {
-    let mut hits = vec![];
+    use futures::stream::{self, StreamExt};
+    use crate::infra::SystemLimits;
+    
+    // Collect JSON file paths first
+    let mut paths = vec![];
     let mut entries = fs::read_dir(dir).await.wrap_err("read policy dir")?;
     while let Ok(Some(e)) = entries.next_entry().await {
         let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(txt) = fs::read_to_string(&p).await else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-            continue;
-        };
-        let Some(list) = v.get("WebAppInstallForceList").and_then(|x| x.as_array()) else {
-            continue;
-        };
-        let mut count = 0usize;
-        for item in list {
-            if let Some(u) = item.get("url").and_then(|x| x.as_str())
-                && u == url
-            {
-                count += 1;
-            }
-        }
-        if count > 0 {
-            hits.push((p, count));
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            paths.push(p);
         }
     }
-    Ok(hits)
+    
+    // Process files concurrently
+    let concurrency = SystemLimits::recommended_io_concurrency().min(paths.len().max(1));
+    
+    let results: Vec<_> = stream::iter(paths)
+        .map(|p| async move {
+            let txt = fs::read_to_string(&p).await.ok()?;
+            let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+            let list = v.get("WebAppInstallForceList").and_then(|x| x.as_array())?;
+            
+            let count = list.iter()
+                .filter(|item| item.get("url").and_then(|x| x.as_str()) == Some(url))
+                .count();
+            
+            if count > 0 { Some((p, count)) } else { None }
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|r| async { r })
+        .collect()
+        .await;
+    
+    Ok(results)
 }
 
 // Map browser name to known managed policy directory
@@ -1775,32 +1789,49 @@ fn policy_dir_for_browser_name(name: &str) -> Option<PathBuf> {
 
 // Remove the given URL from all policy JSON files inside dir; returns number of files changed
 async fn remove_policy_url(dir: &Path, url: &str) -> Result<usize> {
-    let mut changed = 0usize;
+    use futures::stream::{self, StreamExt};
+    use crate::infra::SystemLimits;
+    
+    // Collect JSON file paths first
+    let mut paths = vec![];
     let mut entries = fs::read_dir(dir).await.wrap_err("read policy dir")?;
     while let Ok(Some(e)) = entries.next_entry().await {
         let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(txt) = fs::read_to_string(&p).await else {
-            continue;
-        };
-        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-            continue;
-        };
-        if let Some(arr) = v
-            .get_mut("WebAppInstallForceList")
-            .and_then(|x| x.as_array_mut())
-        {
-            let before = arr.len();
-            arr.retain(|item| item.get("url").and_then(|x| x.as_str()) != Some(url));
-            if arr.len() != before {
-                fs::write(&p, serde_json::to_string_pretty(&v)?).await?;
-                changed += 1;
-            }
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            paths.push(p);
         }
     }
-    Ok(changed)
+    
+    // Process files concurrently
+    let concurrency = SystemLimits::recommended_io_concurrency().min(paths.len().max(1));
+    
+    let results: Vec<_> = stream::iter(paths)
+        .map(|p| async move {
+            let txt = fs::read_to_string(&p).await.ok()?;
+            let mut v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+            
+            let modified = if let Some(arr) = v
+                .get_mut("WebAppInstallForceList")
+                .and_then(|x| x.as_array_mut())
+            {
+                let before = arr.len();
+                arr.retain(|item| item.get("url").and_then(|x| x.as_str()) != Some(url));
+                if arr.len() != before {
+                    if let Ok(content) = serde_json::to_string_pretty(&v) {
+                        if fs::write(&p, content).await.is_ok() {
+                            return Some(1usize);
+                        }
+                    }
+                }
+            }
+            Some(0usize)
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|r| async move { r })
+        .collect()
+        .await;
+    
+    Ok(results.into_iter().sum())
 }
 
 /// Creates a user desktop app with optional custom icon
