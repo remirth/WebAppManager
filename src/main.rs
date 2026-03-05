@@ -184,28 +184,24 @@ async fn handle_manual_manifest_input(
             eprintln!("Could not fetch manifest: {e}");
             eprintln!("Manifest may require authentication. Proceeding with manual installation...\n");
 
-            let manual_name = name_opt.unwrap_or_else(|| {
-                Text::new("App name:")
-                    .with_initial_value(url)
-                    .prompt()
-                    .unwrap_or_else(|_| url.to_string())
-            });
-
-            match manual_install_flow(browser, url, &manual_name).await? {
-                Some(entry) => {
+            if let Some(entry) = manual_install_flow(browser, url, name_opt.as_deref()).await? {
+                save_entry(entry).await?;
+                eprintln!("Done.");
+                Ok(None) // Signal completion
+            } else {
+                // Manual install didn't find desktop file, prompt for app name
+                let manual_name = name_opt.unwrap_or_else(|| {
+                    Text::new("App name:")
+                        .with_initial_value(url)
+                        .prompt()
+                        .unwrap_or_else(|_| url.to_string())
+                });
+                if let Some(entry) = prompt_manual_install_options(browser, url, &manual_name, client).await? {
                     save_entry(entry).await?;
                     eprintln!("Done.");
                     Ok(None) // Signal completion
-                }
-                None => {
-                    match prompt_manual_install_options(browser, url, &manual_name, client).await? {
-                        Some(entry) => {
-                            save_entry(entry).await?;
-                            eprintln!("Done.");
-                            Ok(None) // Signal completion
-                        }
-                        None => Ok(None), // Signal completion
-                    }
+                } else {
+                    Ok(None) // Signal completion
                 }
             }
         }
@@ -552,12 +548,10 @@ async fn install_flow(
         return Ok(());
     }
 
-    // Phase 6-8: App name resolution and validation
-    let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt).await?;
-
+    // Check if both manifest and HTML fetching failed before prompting for app_name
     if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
         // Both manifest and HTML fetching failed - offer manual installation or simple link
-        match prompt_install_options_when_no_data(&browser, &client, &app_name, &url).await? {
+        match prompt_install_options_when_no_data(&browser, &client, &url, name_opt).await? {
             Some(entry) => {
                 save_entry(entry).await?;
                 eprintln!("Done.");
@@ -566,6 +560,9 @@ async fn install_flow(
         }
         return Ok(());
     }
+
+    // Phase 6-8: App name resolution and validation
+    let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt).await?;
 
     if check_existing_installation(&app_name, &url, &browser).await?.is_some() {
         return Ok(());
@@ -1403,10 +1400,11 @@ async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
 
 /// Manual PWA installation flow for sites that require authentication
 /// Spawns a headful browser and waits for user to complete installation
+/// If `app_name` is `None`, extracts it from the discovered desktop file
 async fn manual_install_flow(
     browser: &Browser,
     url: &str,
-    app_name: &str,
+    app_name: Option<&str>,
 ) -> Result<Option<AppEntry>> {
     use tokio::process::Command as TokioCommand;
 
@@ -1487,16 +1485,24 @@ async fn manual_install_flow(
 
         // Extract exec command
         let exec = extract_exec_from_desktop(&desktop_path).await?;
+        
+        // Extract app name from desktop file or use provided name
+        let final_app_name = if let Some(name) = app_name {
+            name.to_string()
+        } else {
+            extract_app_name_from_desktop(&desktop_path).await
+                .unwrap_or_else(|| url.to_string())
+        };
 
-        // Patch the desktop file with user's chosen name
-        if let Err(e) = patch_desktop_file(&desktop_path, app_name).await {
+        // Patch the desktop file with the final name
+        if let Err(e) = patch_desktop_file(&desktop_path, &final_app_name).await {
             debug!("Warning: failed to patch desktop file name: {}", e);
         }
 
         let kind = infer_kind_from_exec(&exec);
 
         Ok(Some(AppEntry {
-            name: app_name.to_string(),
+            name: final_app_name,
             url: url.to_string(),
             exec,
             desktop_file: Some(desktop_path),
@@ -1600,8 +1606,8 @@ async fn prompt_manual_install_options(
             Ok(Some(entry))
         }
         "Retry manual installation" => {
-            // Recursively call manual install again
-            manual_install_flow(browser, url, app_name).await
+            // Recursively call manual install again with the provided app name
+            manual_install_flow(browser, url, Some(app_name)).await
         }
         _ => {
             eprintln!("Exiting without installing.");
@@ -1614,8 +1620,8 @@ async fn prompt_manual_install_options(
 async fn prompt_install_options_when_no_data(
     browser: &Browser,
     client: &Client,
-    app_name: &str,
     url: &str,
+    name_opt: Option<String>,
 ) -> Result<Option<AppEntry>> {
     eprintln!("\nCould not fetch manifest or page content.");
     eprintln!("This may be due to authentication requirements or bot protection.");
@@ -1630,16 +1636,29 @@ async fn prompt_install_options_when_no_data(
 
     match choice {
         "Manual PWA installation (opens browser to install)" => {
-            match manual_install_flow(browser, url, app_name).await? {
-                Some(entry) => Ok(Some(entry)),
-                None => {
-                    // Manual install didn't find desktop file, offer fallback options
-                    prompt_manual_install_options(browser, url, app_name, client).await
-                }
+            if let Some(entry) = manual_install_flow(browser, url, name_opt.as_deref()).await? {
+                Ok(Some(entry))
+            } else {
+                // Manual install didn't find desktop file, prompt for app name and offer fallback
+                let app_name = if let Some(n) = name_opt {
+                    n
+                } else {
+                    Text::new("App name:")
+                        .with_initial_value(url)
+                        .prompt()?
+                };
+                prompt_manual_install_options(browser, url, &app_name, client).await
             }
         }
         "Create simple --app link instead" => {
-            let entry = create_simple_app_entry(browser, client, app_name, url).await?;
+            let app_name = if let Some(n) = name_opt {
+                n
+            } else {
+                Text::new("App name:")
+                    .with_initial_value(url)
+                    .prompt()?
+            };
+            let entry = create_simple_app_entry(browser, client, &app_name, url).await?;
             Ok(Some(entry))
         }
         _ => {
@@ -1658,6 +1677,17 @@ async fn extract_exec_from_desktop(path: &Path) -> Result<String> {
         }
     }
     Err(eyre!("No Exec= in {}", path.display()))
+}
+
+/// Extracts the app name (Name field) from a desktop file.
+async fn extract_app_name_from_desktop(path: &Path) -> Option<String> {
+    let txt = fs::read_to_string(path).await.ok()?;
+    for line in txt.lines() {
+        if line.starts_with("Name=") {
+            return Some(line.trim_start_matches("Name=").trim().to_string());
+        }
+    }
+    None
 }
 
 // Scan all application dirs for an existing matching desktop entry for this app.
@@ -1949,22 +1979,16 @@ async fn try_fetch_site_icon_from_html(
     let doc = Html::parse_document(html);
     let sel = Selector::parse(r#"link[rel~="icon"]"#).unwrap();
     let base = Url::parse(page_url)?;
-    
-    // Find first PNG icon (case-insensitive check on href)
-    let href = doc.select(&sel).find_map(|el| {
-        el.value()
-            .attr("href")
-            .filter(|href| href.to_lowercase().ends_with(".png"))
-            .map(std::string::ToString::to_string)
-    });
-    
-    let Some(href) = href else {
-        return Err(eyre!("No PNG icon link found"));
+    let href = if let Some(el) = doc.select(&sel).next() {
+        el.value().attr("href").map(std::string::ToString::to_string)
+    } else {
+        None
     };
-    
+    let Some(href) = href else {
+        return Err(eyre!("No icon link"));
+    };
     let icon_url = base.join(&href)?;
     debug!("Fetching site icon: {}", icon_url);
-    
     let bytes = client
         .get(icon_url.as_str())
         .send()
@@ -1975,16 +1999,9 @@ async fn try_fetch_site_icon_from_html(
         .bytes()
         .await
         .wrap_err("icon body")?;
-    
-    // Validate PNG magic bytes
-    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err(eyre!("Downloaded file is not a valid PNG"));
-    }
-    
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
     let icons_dir = base.data_dir().join("webappopener").join("icons");
     fs::create_dir_all(&icons_dir).await?;
-    
     let name = icon_url
         .path_segments()
         .and_then(|mut s| s.next_back())
