@@ -1,23 +1,20 @@
 # WebAppOpener Remaining Tasks
 
-## Branch 1: Implement App Module (temp-20240305-implement-app-module) - CURRENT
+## Branch 1: Implement App Module - DONE
 - [x] Create branch
 - [x] Create basic app module structure with helper functions
-- [ ] Build and test
-- [ ] Commit changes
-- [ ] Merge to master
+- [x] Build and test
+- [x] Commit changes
+- [x] Merge to master
 
-Note: Full refactoring of all functions into app module is a large task. 
-For now, creating the structure is sufficient.
+## Branch 2: Add --version Flag - DONE
+- [x] Create branch
+- [x] Add version flag to CLI struct
+- [x] Test version output
+- [x] Commit changes
+- [x] Merge to master
 
-## Branch 2: Add --version Flag
-- [ ] Create branch
-- [ ] Add version flag to CLI struct
-- [ ] Test version output
-- [ ] Commit changes
-- [ ] Merge to master
-
-## Branch 3: Add --dry-run and --non-interactive Flags
+## Branch 3: Add --dry-run and --non-interactive Flags - CURRENT
 - [ ] Create branch
 - [ ] Add --dry-run flag to CLI
 - [ ] Implement dry-run mode for install (show what would be done)

@@ -44,6 +44,10 @@ struct Cli {
     #[arg(long, global = true)]
     trace_devtools: bool,
 
+    /// Non-interactive mode (fail if user input required)
+    #[arg(long, global = true)]
+    non_interactive: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -56,6 +60,9 @@ enum Commands {
         timeout: u64,
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        /// Show what would be installed without making changes
+        #[arg(long)]
+        dry_run: bool,
     },
     Launch {
         name: Option<String>,
@@ -97,10 +104,19 @@ fn init_tracing(cli: &Cli) {
     }
 }
 
+/// Global CLI flags accessible throughout the application.
+static CLI_FLAGS: std::sync::OnceLock<CliFlags> = std::sync::OnceLock::new();
+
+/// Stores global CLI flags for access during execution.
+#[derive(Debug, Clone, Copy)]
+struct CliFlags {
+    non_interactive: bool,
+}
+
 /// Dispatches CLI commands to appropriate handlers.
 async fn dispatch_command(command: Commands) -> Result<()> {
     match command {
-        Commands::Install { url, timeout, name } => install_flow(url, timeout, name).await,
+        Commands::Install { url, timeout, name, dry_run } => install_flow(url, timeout, name, dry_run).await,
         Commands::Launch { name } => launch_flow(name).await,
         Commands::List => list_flow().await,
         Commands::Remove { name } => remove_flow(name).await,
@@ -112,6 +128,11 @@ async fn main() -> Result<()> {
     color_eyre::install().ok();
     let cli = Cli::parse();
     init_tracing(&cli);
+    
+    // Store global flags
+    CLI_FLAGS.set(CliFlags {
+        non_interactive: cli.non_interactive,
+    }).expect("CLI flags should only be set once");
     
     // If no subcommand provided, show help
     match cli.command {
@@ -133,6 +154,9 @@ async fn main() -> Result<()> {
 fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
     let url_input = match url_opt {
         Some(u) => u,
+        None if is_non_interactive() => {
+            return Err(eyre!("--non-interactive mode: URL must be provided via argument"));
+        }
         None => Text::new("Enter URL to install:").prompt()?,
     };
     let url = normalize_url(&url_input);
@@ -248,6 +272,8 @@ async fn resolve_app_name(
 
     let app_name = if let Some(n) = name_opt {
         n
+    } else if is_non_interactive() {
+        return Err(eyre!("--non-interactive mode: App name must be provided via --name argument"));
     } else {
         Text::new("App name:")
             .with_initial_value(&suggested)
@@ -540,10 +566,28 @@ async fn handle_manual_flow(
     }
 }
 
+/// Checks if running in non-interactive mode.
+fn is_non_interactive() -> bool {
+    CLI_FLAGS.get().map(|f| f.non_interactive).unwrap_or(false)
+}
+
+/// Requires input in non-interactive mode or returns error.
+fn require_input<T>(value: Option<T>, name: &str) -> Result<T> {
+    match value {
+        Some(v) => Ok(v),
+        None if is_non_interactive() => Err(eyre!(
+            "--non-interactive mode: {} must be provided via CLI argument",
+            name
+        )),
+        None => Err(eyre!("{} is required", name)),
+    }
+}
+
 async fn install_flow(
     url_opt: Option<String>,
     timeout_secs: u64,
     name_opt: Option<String>,
+    dry_run: bool,
 ) -> Result<()> {
     // Phase 1-3: Setup
     let (_url_input, url) = collect_install_inputs(url_opt)?;
@@ -565,6 +609,14 @@ async fn install_flow(
 
     // Check if both manifest and HTML fetching failed before prompting for app_name
     if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
+        if dry_run {
+            eprintln!("\n[DRY RUN] Would prompt for installation options:");
+            eprintln!("  - Manual PWA installation (opens browser)");
+            eprintln!("  - Create simple --app link");
+            eprintln!("  - Exit");
+            return Ok(());
+        }
+        
         // Both manifest and HTML fetching failed - offer manual installation or simple link
         match prompt_install_options_when_no_data(&browser, &client, &url, name_opt).await? {
             Some(entry) => {
@@ -584,6 +636,24 @@ async fn install_flow(
     }
 
     // Phase 9: Installation
+    if dry_run {
+        eprintln!("\n[DRY RUN] Would perform the following actions:");
+        eprintln!("  URL: {}", url);
+        eprintln!("  App name: {}", app_name);
+        eprintln!("  Browser: {} ({})", browser.name, browser.exe.display());
+        if let Some(m) = &manifest {
+            eprintln!("  Manifest: found (name: {:?}, start_url: {:?})", m.name, m.start_url);
+        } else {
+            eprintln!("  Manifest: not found");
+        }
+        eprintln!("  Timeout: {} seconds", timeout_secs);
+        eprintln!("\n  Actions:");
+        eprintln!("    - Create desktop entry in ~/.local/share/applications/");
+        eprintln!("    - Save entry to registry");
+        eprintln!("\n  No changes were made (dry run mode).");
+        return Ok(());
+    }
+
     execute_installation(InstallContext {
         browser: &browser,
         client: &client,
