@@ -144,65 +144,6 @@ pub async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
     resp.text().await.wrap_err("read body")
 }
 
-/// Extracts the first icon result link from dashboardicons search HTML.
-fn extract_icon_result_link(html: &str) -> Result<String> {
-    use scraper::{Html, Selector};
-
-    let doc = Html::parse_document(html);
-    let selector = Selector::parse(".icon-grid a").map_err(|_| eyre::eyre!("Invalid selector"))?;
-
-    doc.select(&selector)
-        .next()
-        .and_then(|el| el.value().attr("href"))
-        .map(std::string::ToString::to_string)
-        .ok_or_else(|| eyre::eyre!("No icons found on dashboardicons.com"))
-}
-
-/// Extracts PNG image URL from icon page HTML.
-fn extract_png_url(html: &str) -> Result<String> {
-    use scraper::{Html, Selector};
-
-    let doc = Html::parse_document(html);
-    let selector = Selector::parse("img[src*='.png']").map_err(|_| eyre::eyre!("Invalid selector"))?;
-
-    doc.select(&selector)
-        .next()
-        .and_then(|el| el.value().attr("src"))
-        .map(std::string::ToString::to_string)
-        .ok_or_else(|| eyre::eyre!("No PNG icon found"))
-}
-
-/// Makes a relative URL absolute if needed.
-fn make_absolute_url(url: &str) -> String {
-    if url.starts_with("http") {
-        url.to_string()
-    } else {
-        format!("https://dashboardicons.com{url}")
-    }
-}
-
-/// Fetches icon URL from dashboardicons.com.
-pub async fn fetch_dashboard_icon(client: &Client, app_name: &str) -> Result<String> {
-    // Search for icon
-    let search_url = format!(
-        "https://dashboardicons.com/icons?q={}",
-        app_name.replace(' ', "+")
-    );
-    tracing::debug!("Searching dashboardicons.com: {}", search_url);
-
-    let search_html = client.get(&search_url).send().await?.text().await?;
-    let result_link = extract_icon_result_link(&search_html)?;
-
-    // Fetch icon page
-    let icon_page_url = format!("https://dashboardicons.com{result_link}");
-    tracing::debug!("Fetching icon page: {}", icon_page_url);
-
-    let icon_page_html = client.get(&icon_page_url).send().await?.text().await?;
-    let png_url = extract_png_url(&icon_page_html)?;
-
-    Ok(make_absolute_url(&png_url))
-}
-
 /// Downloads an icon and validates it's a PNG.
 pub async fn download_icon_png(client: &Client, icon_url: &str) -> Result<std::path::PathBuf> {
     use directories::BaseDirs;

@@ -23,7 +23,7 @@ use domain::{
     DesktopCandidate, ManifestInfo, Registry,
 };
 use infra::{
-    application_dirs, collect_desktop_candidates, download_icon_png, fetch_dashboard_icon,
+    application_dirs, collect_desktop_candidates, download_icon_png,
     fetch_page_html, http_client, make_user_agent, registry_path, save_entry,
 };
 
@@ -255,9 +255,8 @@ async fn create_simple_app_entry(
 ) -> Result<AppEntry> {
     eprintln!("\nCreating desktop shortcut with provided information...\n");
 
-    let suggested_icon = fetch_dashboard_icon(client, app_name).await.ok();
+    eprintln!("Tip: You can find icons at https://dashboardicons.com");
     let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
-        .with_initial_value(&suggested_icon.unwrap_or_default())
         .prompt()?;
 
     let icon_path = if icon_url.is_empty() {
@@ -1563,14 +1562,6 @@ async fn prompt_manual_install_options(
 ) -> Result<Option<AppEntry>> {
     eprintln!("\nNo PWA installation detected.");
 
-    // Start fetching icon in the background while showing prompt
-    // This overlaps network I/O with user interaction time
-    let client_clone = client.clone();
-    let app_name_clone = app_name.to_string();
-    let icon_fetch_future = tokio::spawn(async move {
-        fetch_dashboard_icon(&client_clone, &app_name_clone).await.ok()
-    });
-
     let options = vec![
         "Install as --app link instead",
         "Retry manual installation",
@@ -1582,12 +1573,9 @@ async fn prompt_manual_install_options(
     match choice {
         "Install as --app link instead" => {
             eprintln!("Creating per-user --app desktop entry...");
-
-            // Await the icon fetch (likely already complete from background task)
-            let suggested_icon = icon_fetch_future.await.ok().flatten();
+            eprintln!("Tip: You can find icons at https://dashboardicons.com");
 
             let icon_url = Text::new("Icon URL (optional, press Enter to skip):")
-                .with_initial_value(&suggested_icon.unwrap_or_default())
                 .prompt()?;
 
             // Download icon if provided (PNG only)

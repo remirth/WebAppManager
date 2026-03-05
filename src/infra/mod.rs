@@ -20,6 +20,6 @@ pub mod system_limits;
 // Re-export commonly used functions
 pub use desktop::collect_desktop_candidates;
 pub use filesystem::application_dirs;
-pub use http::{download_icon_png, fetch_dashboard_icon, fetch_page_html, http_client, make_user_agent};
+pub use http::{download_icon_png, fetch_page_html, http_client, make_user_agent};
 pub use registry::{registry_path, save_entry};
 pub use system_limits::SystemLimits;
