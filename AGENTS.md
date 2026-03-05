@@ -45,6 +45,12 @@ cargo clippy
 
 # Run Clippy with all features and treat warnings as errors
 cargo clippy --all-features -- -D warnings
+
+# Run pedantic Clippy (stricter checks - REQUIRED before merge)
+cargo clippy --all-features -- -W clippy::pedantic -D warnings
+
+# Fix pedantic Clippy warnings automatically (where possible)
+cargo clippy --all-features --fix -- -W clippy::pedantic -D warnings
 ```
 
 ## Code Style Guidelines
@@ -199,6 +205,9 @@ When working on changes, follow this branch-based workflow:
    # Check and fix Clippy warnings
    cargo clippy --all-features -- -D warnings
    
+   # Run pedantic Clippy (stricter checks - REQUIRED before merge)
+   cargo clippy --all-features -- -W clippy::pedantic -D warnings
+   
    # Ensure code is properly formatted
    cargo fmt
    
@@ -209,6 +218,7 @@ When working on changes, follow this branch-based workflow:
    WAO_QUALITY_GATE=1 cargo build
    ```
    - All Clippy warnings must be resolved
+   - Pedantic Clippy must pass with zero warnings
    - Quality gate must pass with zero violations
    - Review the quality report at `target/debug/metrics/report.md`
    - If violations exist, refactor code to reduce complexity before merging

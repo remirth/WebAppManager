@@ -1,4 +1,4 @@
-//! HTTP client operations for the web_app_opener application.
+//! HTTP client operations for the `web_app_opener` application.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -43,8 +43,7 @@ pub async fn make_user_agent(browser: &Browser) -> String {
         drop(cached);
         debug!("Using cached browser version for {}", browser.name);
         return format!(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
-            cached_version
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{cached_version} Safari/537.36"
         );
     }
     
@@ -72,10 +71,9 @@ pub async fn make_user_agent(browser: &Browser) -> String {
                     .find(|t| {
                         t.chars()
                             .next()
-                            .map(|c| c.is_ascii_digit())
-                            .unwrap_or(false)
+                            .is_some_and(|c| c.is_ascii_digit())
                     })
-                    .map(|t| t.to_string())
+                    .map(std::string::ToString::to_string)
             })
     }).await.ok().flatten();
     
@@ -87,8 +85,7 @@ pub async fn make_user_agent(browser: &Browser) -> String {
     
     // Build a Chromium UA
     format!(
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
-        ver
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"
     )
 }
 
@@ -109,7 +106,7 @@ pub async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
                 } else {
                     parts[0].to_string()
                 };
-                Some(format!("{},en;q=0.9", tag))
+                Some(format!("{tag},en;q=0.9"))
             }
         })
         .unwrap_or_else(|| "en-US,en;q=0.9".to_string());
@@ -157,7 +154,7 @@ fn extract_icon_result_link(html: &str) -> Result<String> {
     doc.select(&selector)
         .next()
         .and_then(|el| el.value().attr("href"))
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .ok_or_else(|| eyre::eyre!("No icons found on dashboardicons.com"))
 }
 
@@ -171,7 +168,7 @@ fn extract_png_url(html: &str) -> Result<String> {
     doc.select(&selector)
         .next()
         .and_then(|el| el.value().attr("src"))
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .ok_or_else(|| eyre::eyre!("No PNG icon found"))
 }
 
@@ -180,7 +177,7 @@ fn make_absolute_url(url: &str) -> String {
     if url.starts_with("http") {
         url.to_string()
     } else {
-        format!("https://dashboardicons.com{}", url)
+        format!("https://dashboardicons.com{url}")
     }
 }
 
@@ -197,7 +194,7 @@ pub async fn fetch_dashboard_icon(client: &Client, app_name: &str) -> Result<Str
     let result_link = extract_icon_result_link(&search_html)?;
 
     // Fetch icon page
-    let icon_page_url = format!("https://dashboardicons.com{}", result_link);
+    let icon_page_url = format!("https://dashboardicons.com{result_link}");
     tracing::debug!("Fetching icon page: {}", icon_page_url);
 
     let icon_page_html = client.get(&icon_page_url).send().await?.text().await?;

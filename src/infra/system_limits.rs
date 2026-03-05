@@ -3,6 +3,8 @@
 //! This module provides utilities to detect system resource limits
 //! and recommend safe concurrency levels for I/O operations.
 
+#![allow(dead_code)]
+
 use std::fmt::Debug;
 use std::future::Future;
 use tracing::warn;
@@ -17,7 +19,7 @@ impl SystemLimits {
         use nix::sys::resource::{getrlimit, Resource};
         getrlimit(Resource::RLIMIT_NOFILE)
             .ok()
-            .map(|(soft, _)| soft as usize)
+            .and_then(|(soft, _)| soft.try_into().ok())
     }
 
     #[cfg(not(unix))]
@@ -84,7 +86,7 @@ where
     use futures::stream::{self, StreamExt};
 
     let results: Vec<_> = stream::iter(items)
-        .map(|item| processor(item))
+        .map(processor)
         .buffer_unordered(concurrency)
         .collect()
         .await;
@@ -107,7 +109,7 @@ where
 
 /// Spawn tasks for each item and collect results.
 ///
-/// Similar to process_concurrent but uses tokio::spawn.
+/// Similar to `process_concurrent` but uses `tokio::spawn`.
 /// Best for CPU-bound or blocking work.
 pub async fn spawn_concurrent<T, F, R, E>(
     items: Vec<T>,
@@ -138,7 +140,7 @@ where
 
     for handle in handles {
         match handle.await {
-            Ok((item, Ok(result))) => successes.push(result),
+            Ok((_item, Ok(result))) => successes.push(result),
             Ok((item, Err(e))) => {
                 warn!("Task failed for item: {:?}", item);
                 failures.push((item, e));

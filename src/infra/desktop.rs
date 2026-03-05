@@ -1,4 +1,4 @@
-//! Desktop file operations for the web_app_opener application.
+//! Desktop file operations for the `web_app_opener` application.
 
 use std::path::PathBuf;
 use tokio::fs;
@@ -7,7 +7,7 @@ use tracing::warn;
 use crate::domain::DesktopCandidate;
 use crate::infra::SystemLimits;
 
-/// Attempts to read a desktop file and create a DesktopCandidate.
+/// Attempts to read a desktop file and create a `DesktopCandidate`.
 async fn try_read_desktop_file(path: PathBuf) -> Option<DesktopCandidate> {
     // Validate it's a .desktop file
     if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
@@ -49,8 +49,8 @@ pub async fn collect_desktop_candidates(app_dirs: &[PathBuf]) -> Vec<DesktopCand
     
     let results = stream::iter(app_dirs.iter().cloned())
         .map(|dir| async move {
-            let candidates = scan_desktop_directory(dir).await;
-            candidates
+            
+            scan_desktop_directory(dir).await
         })
         .buffer_unordered(concurrency)
         .collect::<Vec<_>>()
@@ -61,6 +61,7 @@ pub async fn collect_desktop_candidates(app_dirs: &[PathBuf]) -> Vec<DesktopCand
 }
 
 /// Concurrently processes desktop files with the given matcher function.
+#[allow(dead_code)]
 pub async fn process_desktop_files_concurrent<T, F, Fut>(
     paths: Vec<PathBuf>,
     processor: F,

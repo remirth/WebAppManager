@@ -39,7 +39,7 @@ struct Cli {
     #[arg(long, global = true)]
     trace_fetch: bool,
 
-    /// Trace DevTools protocol (dump CDP HTTP/WS traffic)
+    /// Trace `DevTools` protocol (dump CDP HTTP/WS traffic)
     #[arg(long, global = true)]
     trace_devtools: bool,
 
@@ -71,8 +71,7 @@ fn init_tracing(cli: &Cli) {
 
     let env_dev = std::env::var("WAO_DEV")
         .ok()
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let dev_build = cfg!(debug_assertions);
     let verbose = cli.verbose || env_dev || dev_build;
 
@@ -115,12 +114,12 @@ async fn main() -> Result<()> {
 }
 
 /// Collects initial inputs for installation.
-async fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
+fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
     let url_input = match url_opt {
         Some(u) => u,
         None => Text::new("Enter URL to install:").prompt()?,
     };
-    let url = normalize_url(&url_input)?;
+    let url = normalize_url(&url_input);
     debug!("Install requested for URL: {}", url);
     Ok((url_input, url))
 }
@@ -181,7 +180,7 @@ async fn handle_manual_manifest_input(
             Ok(Some((m, name_override)))
         }
         Err(e) => {
-            eprintln!("Could not fetch manifest: {}", e);
+            eprintln!("Could not fetch manifest: {e}");
             eprintln!("Manifest may require authentication. Proceeding with manual installation...\n");
 
             let manual_name = name_opt.unwrap_or_else(|| {
@@ -261,15 +260,15 @@ async fn create_simple_app_entry(
         .with_initial_value(&suggested_icon.unwrap_or_default())
         .prompt()?;
 
-    let icon_path = if !icon_url.is_empty() {
-        download_icon_png(client, &icon_url).await.ok()
-    } else {
+    let icon_path = if icon_url.is_empty() {
         None
+    } else {
+        download_icon_png(client, &icon_url).await.ok()
     };
 
     let entry = create_user_desktop_app_with_icon(browser, app_name, url, icon_path).await?;
     save_entry(entry.clone()).await?;
-    eprintln!("Created desktop shortcut for '{}'.", app_name);
+    eprintln!("Created desktop shortcut for '{app_name}'.");
     Ok(entry)
 }
 
@@ -309,7 +308,7 @@ async fn check_existing_installation(
     Ok(None)
 }
 
-/// Resolves the install URL from manifest start_url.
+/// Resolves the install URL from manifest `start_url`.
 fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
     if let Some(m) = manifest && let Some(start_url) = &m.start_url
         && let Ok(base) = Url::parse(url) {
@@ -323,7 +322,7 @@ fn resolve_install_url(url: &str, manifest: Option<&ManifestInfo>) -> String {
 }
 
 /// Prompts user about policy duplicates and returns true to proceed.
-async fn confirm_policy_duplicates(dups: &[(PathBuf, usize)]) -> Result<bool> {
+fn confirm_policy_duplicates(dups: &[(PathBuf, usize)]) -> Result<bool> {
     eprintln!("Found existing policy entries for this URL in:");
     for (p, count) in dups {
         eprintln!(
@@ -345,7 +344,7 @@ async fn check_and_handle_duplicates(
 ) -> Result<()> {
     if let Some(dir) = &browser.policy_dir {
         let dups = find_policy_duplicates(dir, install_url).await?;
-        if !dups.is_empty() && !confirm_policy_duplicates(&dups).await? {
+        if !dups.is_empty() && !confirm_policy_duplicates(&dups)? {
             return Err(eyre!("User cancelled managed install"));
         }
     }
@@ -360,8 +359,7 @@ fn resolve_managed_name(app_name: &str, manifest: Option<&ManifestInfo>) -> Stri
 
     if managed_name != app_name {
         eprintln!(
-            "Managed install uses manifest name '{}'; overriding provided name '{}'.",
-            managed_name, app_name
+            "Managed install uses manifest name '{managed_name}'; overriding provided name '{app_name}'."
         );
     }
     managed_name
@@ -518,19 +516,16 @@ async fn handle_manual_flow(
         return Ok(false);
     }
 
-    match handle_manual_manifest_input(client, browser, url, name_opt).await? {
-        Some((m, name_override)) => {
-            *manifest = Some(m);
-            *has_manifest = true;
-            *app_name_override = name_override;
-            Ok(false)
+    if let Some((m, name_override)) = handle_manual_manifest_input(client, browser, url, name_opt).await? {
+        *manifest = Some(m);
+        *has_manifest = true;
+        *app_name_override = name_override;
+        Ok(false)
+    } else {
+        if manifest.is_none() && url.is_empty() {
+            eprintln!("Skipping manifest. Will create desktop shortcut with provided information...");
         }
-        None => {
-            if manifest.is_none() && url.is_empty() {
-                eprintln!("Skipping manifest. Will create desktop shortcut with provided information...");
-            }
-            Ok(true)
-        }
+        Ok(true)
     }
 }
 
@@ -540,7 +535,7 @@ async fn install_flow(
     name_opt: Option<String>,
 ) -> Result<()> {
     // Phase 1-3: Setup
-    let (_url_input, url) = collect_install_inputs(url_opt).await?;
+    let (_url_input, url) = collect_install_inputs(url_opt)?;
     let browser = detect_browser().await?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
     eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
     
@@ -610,25 +605,21 @@ async fn load_registry() -> Result<Registry> {
 
 /// Resolves which app to launch, prompting user if needed.
 fn resolve_app_to_launch(name_opt: Option<String>, reg: &Registry) -> Result<String> {
-    match name_opt {
-        Some(n) => Ok(n),
-        None => {
-            if reg.apps.is_empty() {
-                return Err(eyre!("No apps installed."));
-            }
-            let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
-            Ok(Select::new("Select app to launch:", options).prompt()?)
+    if let Some(n) = name_opt { Ok(n) } else {
+        if reg.apps.is_empty() {
+            return Err(eyre!("No apps installed."));
         }
+        let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+        Ok(Select::new("Select app to launch:", options).prompt()?)
     }
 }
 
 /// Builds launch command parts from exec string.
 fn build_launch_command(exec: &str) -> Result<(String, Vec<String>)> {
-    let parts = shlex_split(exec)?;
+    let parts = shlex_split(exec);
     let exe = parts
         .first()
-        .ok_or_else(|| eyre!("Malformed exec command"))?
-        .to_string();
+        .ok_or_else(|| eyre!("Malformed exec command"))?.clone();
     let args = parts.iter().skip(1).cloned().collect::<Vec<_>>();
     Ok((exe, args))
 }
@@ -678,15 +669,12 @@ async fn list_flow() -> Result<()> {
 
 /// Resolves which app to remove, prompting user if needed.
 fn resolve_app_to_remove(name_opt: Option<String>, reg: &Registry) -> Result<String> {
-    match name_opt {
-        Some(n) => Ok(n),
-        None => {
-            if reg.apps.is_empty() {
-                return Err(eyre!("No apps installed."));
-            }
-            let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
-            Ok(Select::new("Select app to remove:", options).prompt()?)
+    if let Some(n) = name_opt { Ok(n) } else {
+        if reg.apps.is_empty() {
+            return Err(eyre!("No apps installed."));
         }
+        let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+        Ok(Select::new("Select app to remove:", options).prompt()?)
     }
 }
 
@@ -716,7 +704,7 @@ async fn remove_managed_policy(entry: &AppEntry) {
 
     match remove_policy_url(&dir, &entry.url).await {
         Ok(changed) => report_policy_removal(changed, &dir),
-        Err(e) => eprintln!("Warning: failed to update managed policy: {}", e),
+        Err(e) => eprintln!("Warning: failed to update managed policy: {e}"),
     }
 }
 
@@ -749,23 +737,23 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Parses manifest JSON into ManifestInfo.
+/// Parses manifest JSON into `ManifestInfo`.
 /// Parses manifest JSON asynchronously to avoid blocking the runtime.
 async fn parse_manifest_json(json: String) -> Result<ManifestInfo> {
     // Use spawn_blocking for CPU-intensive JSON parsing
     tokio::task::spawn_blocking(move || {
         let v: serde_json::Value = serde_json::from_str(&json).wrap_err("parse manifest json")?;
 
-        let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let name = v.get("name").and_then(|x| x.as_str()).map(std::string::ToString::to_string);
         let short_name = v
             .get("short_name")
             .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
+            .map(std::string::ToString::to_string);
         let start_url = v
             .get("start_url")
             .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
-        let app_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+            .map(std::string::ToString::to_string);
+        let app_id = v.get("id").and_then(|x| x.as_str()).map(std::string::ToString::to_string);
 
         if name.is_none() && short_name.is_none() {
             return Err(eyre!("Manifest missing name/short_name"));
@@ -781,7 +769,7 @@ async fn parse_manifest_json(json: String) -> Result<ManifestInfo> {
 }
 
 /// Extracts manifest URL from HTML document asynchronously.
-/// Uses spawn_blocking to avoid blocking the async runtime during HTML parsing.
+/// Uses `spawn_blocking` to avoid blocking the async runtime during HTML parsing.
 async fn extract_manifest_url(html: String, page_url: String) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let doc = Html::parse_document(&html);
@@ -1072,11 +1060,10 @@ async fn detect_browser() -> Result<Option<Browser>> {
     }
 
     // Try to match xdg default browser
-    if let Some(def) = default {
-        if let Some(browser) = select_by_xdg_default(&candidates, &def) {
+    if let Some(def) = default
+        && let Some(browser) = select_by_xdg_default(&candidates, &def) {
             return Ok(Some(browser));
         }
-    }
 
     // Fall back to preference order
     Ok(select_by_preference(&candidates))
@@ -1093,7 +1080,7 @@ async fn can_write_policy(browser: &Browser) -> bool {
         // Try to write a temp file to verify actual write permission
         let test_path = dir.join(".wao-permcheck.tmp");
         match fs::write(&test_path, b"{}").await {
-            Ok(_) => {
+            Ok(()) => {
                 let _ = fs::remove_file(&test_path).await;
                 debug!("Policy dir writable: {}", dir.display());
                 true
@@ -1340,7 +1327,7 @@ async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
 
     // Phase 2 & 3: Shutdown browser AND do fallback search concurrently
     // These operations are independent - browser shutdown doesn't affect file search
-    let (found, _) = tokio::join!(
+    let (found, ()) = tokio::join!(
         async {
             if found.is_none() {
                 fallback_desktop_search(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, start_time).await
@@ -1352,9 +1339,8 @@ async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
     );
 
     // Phase 4: Resolve desktop file and build entry
-    let (exec_cmd, desktop_file) = match resolve_desktop_file(found, ctx.user_desktop).await {
-        Ok(result) => result,
-        Err(_) => return Err(eyre!("Failed to find installed desktop entry for '{}'", ctx.app_name)),
+    let Ok((exec_cmd, desktop_file)) = resolve_desktop_file(found, ctx.user_desktop).await else {
+        return Err(eyre!("Failed to find installed desktop entry for '{}'", ctx.app_name));
     };
 
     // Phase 5: Patch desktop file
@@ -1376,7 +1362,7 @@ async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
 /// Patches a desktop file to use the user's chosen name instead of the URL or manifest name
 async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
     let content = fs::read_to_string(path).await?;
-    let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
+    let mut lines: Vec<String> = content.lines().map(std::string::ToString::to_string).collect();
     let mut modified = false;
 
     for line in &mut lines {
@@ -1393,7 +1379,7 @@ async fn patch_desktop_file(path: &Path, user_name: &str) -> Result<()> {
                     current,
                     user_name
                 );
-                *line = format!("Name={}", user_name);
+                *line = format!("Name={user_name}");
                 modified = true;
             }
             break; // Only patch the first Name= line
@@ -1515,7 +1501,7 @@ async fn manual_install_flow(
     }
 }
 
-/// Poll for new desktop files created after start_time
+/// Poll for new desktop files created after `start_time`
 /// Checks if a file is a valid PWA desktop candidate.
 async fn check_pwa_desktop_candidate(path: &Path, start_time: SystemTime) -> Option<(PathBuf, SystemTime)> {
     // Check if it's a .desktop file with valid name
@@ -1605,10 +1591,10 @@ async fn prompt_manual_install_options(
                 .prompt()?;
 
             // Download icon if provided (PNG only)
-            let icon_path = if !icon_url.is_empty() {
-                download_icon_png(client, &icon_url).await.ok()
-            } else {
+            let icon_path = if icon_url.is_empty() {
                 None
+            } else {
+                download_icon_png(client, &icon_url).await.ok()
             };
 
             // Create --app desktop entry
@@ -1669,15 +1655,14 @@ async fn scan_existing_desktop(expected_name: &str, expected_url: &str) -> Optio
                 fs::metadata(&p)
             );
             
-            if let (Ok(txt), Ok(meta)) = (txt_result, meta_result) {
-                if let Ok(mt) = meta.modified() {
+            if let (Ok(txt), Ok(meta)) = (txt_result, meta_result)
+                && let Ok(mt) = meta.modified() {
                     return Some(DesktopCandidate {
                         path: p,
                         text: txt,
                         modified: mt,
                     });
                 }
-            }
             None
         })
         .buffer_unordered(concurrency)
@@ -1844,14 +1829,12 @@ Categories=Network;
         exec_cmd,
         sanitized,
         icon_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "web-browser".to_string())
+            .as_ref().map_or_else(|| "web-browser".to_string(), |p| p.display().to_string())
     );
 
     let desktop_dir = base.data_dir().join("applications");
     fs::create_dir_all(&desktop_dir).await?;
-    let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
+    let desktop_file = desktop_dir.join(format!("wao-{sanitized}.desktop"));
     fs::write(&desktop_file, desktop_contents).await?;
     debug!("Wrote desktop file: {}", desktop_file.display());
 
@@ -1907,7 +1890,7 @@ Categories=Network;
 
     let desktop_dir = base.data_dir().join("applications");
     fs::create_dir_all(&desktop_dir).await?;
-    let desktop_file = desktop_dir.join(format!("wao-{}.desktop", sanitized));
+    let desktop_file = desktop_dir.join(format!("wao-{sanitized}.desktop"));
     fs::write(&desktop_file, desktop_contents).await?;
     debug!("Wrote desktop file: {}", desktop_file.display());
 
@@ -1932,7 +1915,7 @@ async fn try_fetch_site_icon_from_html(
     let sel = Selector::parse(r#"link[rel~="icon"]"#).unwrap();
     let base = Url::parse(page_url)?;
     let href = if let Some(el) = doc.select(&sel).next() {
-        el.value().attr("href").map(|s| s.to_string())
+        el.value().attr("href").map(std::string::ToString::to_string)
     } else {
         None
     };
@@ -2029,7 +2012,7 @@ fn shell_escape<D: std::fmt::Display>(d: D) -> String {
 }
 
 // Minimal shlex-like splitter for Exec lines
-fn shlex_split(cmd: &str) -> Result<Vec<String>> {
+fn shlex_split(cmd: &str) -> Vec<String> {
     let mut args = vec![];
     let mut cur = String::new();
     let mut in_s = false;
@@ -2050,7 +2033,7 @@ fn shlex_split(cmd: &str) -> Result<Vec<String>> {
     if !cur.is_empty() {
         args.push(cur);
     }
-    Ok(args)
+    args
 }
 
 // Choose the best candidate by modified time, preferring files modified after start_time
@@ -2093,7 +2076,7 @@ fn exec_from_text(txt: &str) -> Option<String> {
 
 fn prompt_choose_desktop(cands: &[&DesktopCandidate]) -> Option<PathBuf> {
     let mut labels = Vec::new();
-    for c in cands.iter() {
+    for c in cands {
         let exec = exec_from_text(&c.text).unwrap_or_default();
         let short_exec = if exec.len() > 80 {
             format!("{}…", &exec[..80])

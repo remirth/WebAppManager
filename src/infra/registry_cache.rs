@@ -3,6 +3,8 @@
 //! This module provides a cached registry that minimizes file I/O
 //! by keeping the registry in memory and batching writes.
 
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -143,18 +145,17 @@ impl Drop for RegistryCache {
     fn drop(&mut self) {
         // Note: We can't do async work in Drop, but we can warn if dirty
         // In practice, the cache should be explicitly flushed before dropping
-        if let Ok(dirty) = self.dirty.try_read() {
-            if *dirty {
+        if let Ok(dirty) = self.dirty.try_read()
+            && *dirty {
                 warn!("RegistryCache dropped with unsaved changes!");
             }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AppKind, Browser};
+    use crate::domain::AppKind;
     
     fn create_test_entry(name: &str) -> AppEntry {
         AppEntry {
