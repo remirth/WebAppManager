@@ -1949,16 +1949,22 @@ async fn try_fetch_site_icon_from_html(
     let doc = Html::parse_document(html);
     let sel = Selector::parse(r#"link[rel~="icon"]"#).unwrap();
     let base = Url::parse(page_url)?;
-    let href = if let Some(el) = doc.select(&sel).next() {
-        el.value().attr("href").map(std::string::ToString::to_string)
-    } else {
-        None
-    };
+    
+    // Find first PNG icon (case-insensitive check on href)
+    let href = doc.select(&sel).find_map(|el| {
+        el.value()
+            .attr("href")
+            .filter(|href| href.to_lowercase().ends_with(".png"))
+            .map(std::string::ToString::to_string)
+    });
+    
     let Some(href) = href else {
-        return Err(eyre!("No icon link"));
+        return Err(eyre!("No PNG icon link found"));
     };
+    
     let icon_url = base.join(&href)?;
     debug!("Fetching site icon: {}", icon_url);
+    
     let bytes = client
         .get(icon_url.as_str())
         .send()
@@ -1969,9 +1975,16 @@ async fn try_fetch_site_icon_from_html(
         .bytes()
         .await
         .wrap_err("icon body")?;
+    
+    // Validate PNG magic bytes
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(eyre!("Downloaded file is not a valid PNG"));
+    }
+    
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
     let icons_dir = base.data_dir().join("webappopener").join("icons");
     fs::create_dir_all(&icons_dir).await?;
+    
     let name = icon_url
         .path_segments()
         .and_then(|mut s| s.next_back())
