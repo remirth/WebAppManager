@@ -43,6 +43,37 @@ pub async fn save_entry(entry: AppEntry) -> Result<()> {
 mod tests {
     use super::*;
     use crate::domain::{AppEntry, AppKind};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Generate a unique test registry path to avoid conflicts between tests.
+    fn test_registry_path() -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("wao-test-registry-{}.json", timestamp))
+    }
+
+    /// Load registry from a specific path.
+    async fn load_registry_at(path: &PathBuf) -> Result<Registry> {
+        if path.exists() {
+            let data = fs::read_to_string(path).await?;
+            Ok(serde_json::from_str(&data)?)
+        } else {
+            Ok(Registry::default())
+        }
+    }
+
+    /// Save entry to a specific registry path.
+    async fn save_entry_at(path: &PathBuf, entry: AppEntry) -> Result<()> {
+        let mut reg = load_registry_at(path).await?;
+        reg.apps.insert(entry.name.to_lowercase(), entry.clone());
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).await?;
+        }
+        fs::write(path, serde_json::to_vec_pretty(&reg)?).await?;
+        Ok(())
+    }
 
     #[test]
     fn test_registry_path_returns_valid_path() {
@@ -55,6 +86,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_save_and_load_registry_roundtrip() {
+        let test_path = test_registry_path();
+
         // Create a test entry
         let entry = AppEntry {
             name: "TestApp".to_string(),
@@ -65,16 +98,15 @@ mod tests {
             kind: AppKind::AppWindow,
         };
 
-        // Save entry
-        let result = save_entry(entry.clone()).await;
+        // Save entry to test path
+        let result = save_entry_at(&test_path, entry.clone()).await;
         assert!(result.is_ok());
 
-        // Load registry and verify
-        let reg = load_registry().await.unwrap();
+        // Load registry from test path and verify
+        let reg = load_registry_at(&test_path).await.unwrap();
         assert!(reg.apps.contains_key("testapp"));
-        
+
         // Cleanup
-        let path = registry_path().unwrap();
-        let _ = tokio::fs::remove_file(path).await;
+        let _ = tokio::fs::remove_file(&test_path).await;
     }
 }

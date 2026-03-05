@@ -55,6 +55,26 @@ impl RegistryCache {
             .ok_or_else(|| eyre!("Could not resolve config dir"))?;
         Ok(proj.config_dir().join("registry.json"))
     }
+
+    /// Load or create a new registry cache from a specific path (for testing).
+    #[cfg(test)]
+    async fn load_at(path: PathBuf) -> Result<Self> {
+        let apps = if path.exists() {
+            debug!("Loading registry from {}", path.display());
+            let data = fs::read_to_string(&path).await?;
+            let reg: Registry = serde_json::from_str(&data)?;
+            Arc::new(DashMap::from_iter(reg.apps))
+        } else {
+            debug!("Creating new registry");
+            Arc::new(DashMap::new())
+        };
+
+        Ok(Self {
+            apps,
+            dirty: Arc::new(RwLock::new(false)),
+            path,
+        })
+    }
     
     /// Save a single entry to the cache (marks as dirty).
     pub async fn save_entry(&self, entry: AppEntry) {
@@ -156,7 +176,17 @@ impl Drop for RegistryCache {
 mod tests {
     use super::*;
     use crate::domain::AppKind;
-    
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Generate a unique test registry path to avoid conflicts between tests.
+    fn test_registry_path() -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("wao-test-cache-{}.json", timestamp))
+    }
+
     fn create_test_entry(name: &str) -> AppEntry {
         AppEntry {
             name: name.to_string(),
@@ -167,49 +197,61 @@ mod tests {
             kind: AppKind::AppWindow,
         }
     }
-    
+
     #[tokio::test]
     async fn test_cache_save_and_get() {
-        let cache = RegistryCache::load().await.unwrap();
+        let test_path = test_registry_path();
+        let cache = RegistryCache::load_at(test_path).await.unwrap();
         let entry = create_test_entry("TestApp");
-        
+
         cache.save_entry(entry.clone()).await;
         assert!(cache.is_dirty().await);
-        
+
         let retrieved = cache.get("testapp");
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap().name, "TestApp");
+
+        // Cleanup
+        let _ = tokio::fs::remove_file(&cache.path).await;
     }
-    
+
     #[tokio::test]
     async fn test_cache_flush_and_reload() {
-        let cache = RegistryCache::load().await.unwrap();
+        let test_path = test_registry_path();
+        let cache = RegistryCache::load_at(test_path.clone()).await.unwrap();
         let entry = create_test_entry("FlushTest");
-        
+
         cache.save_entry(entry).await;
         assert!(cache.is_dirty().await);
-        
+
         cache.flush().await.unwrap();
         assert!(!cache.is_dirty().await);
-        
+
         // Create new cache instance (simulates restart)
-        let cache2 = RegistryCache::load().await.unwrap();
+        let cache2 = RegistryCache::load_at(test_path.clone()).await.unwrap();
         let retrieved = cache2.get("flushtest");
         assert!(retrieved.is_some());
+
+        // Cleanup
+        let _ = tokio::fs::remove_file(&test_path).await;
     }
-    
+
     #[tokio::test]
     async fn test_cache_remove() {
-        let cache = RegistryCache::load().await.unwrap();
+        let test_path = test_registry_path();
+        let cache = RegistryCache::load_at(test_path.clone()).await.unwrap();
         let entry = create_test_entry("RemoveTest");
-        
+
         cache.save_entry(entry).await;
         cache.flush().await.unwrap();
-        
+
         let removed = cache.remove("removetest").await;
         assert!(removed.is_some());
         assert!(cache.is_dirty().await);
-        
+
         assert!(cache.get("removetest").is_none());
+
+        // Cleanup
+        let _ = tokio::fs::remove_file(&test_path).await;
     }
 }
