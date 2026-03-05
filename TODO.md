@@ -24,16 +24,16 @@
 - [x] Commit changes
 - [x] Merge to master
 
-## Branch 4: Update README - CURRENT
-- [ ] Create branch
-- [ ] Remove "Automatic icon fetching from dashboardicons.com" mention
-- [ ] Update architecture section (app module now implemented)
-- [ ] Add info about --dry-run and --non-interactive flags
-- [ ] Add flatpak/snap compatibility notes
-- [ ] Commit changes
-- [ ] Merge to master
+## Branch 4: Update README - DONE
+- [x] Create branch
+- [x] Remove "Automatic icon fetching from dashboardicons.com" mention
+- [x] Update architecture section (app module now implemented)
+- [x] Add info about --dry-run and --non-interactive flags
+- [x] Add flatpak/snap compatibility notes
+- [x] Commit changes
+- [x] Merge to master
 
-## Branch 5: Create ROADMAP.md
+## Branch 5: Create ROADMAP.md - CURRENT
 - [ ] Create branch
 - [ ] Create ROADMAP.md with:
   - Firefox Support
