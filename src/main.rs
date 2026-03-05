@@ -76,7 +76,8 @@ fn init_tracing(cli: &Cli) {
     let verbose = cli.verbose || env_dev || dev_build;
 
     let filter = if verbose {
-        EnvFilter::new("debug")
+        // Enable debug for our app but suppress html5ever/scraper parser noise
+        EnvFilter::new("debug,html5ever=error,selectors=error")
     } else {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
     };
