@@ -555,7 +555,14 @@ async fn install_flow(
     let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt).await?;
 
     if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
-        create_simple_app_entry(&browser, &client, &app_name, &url).await?;
+        // Both manifest and HTML fetching failed - offer manual installation or simple link
+        match prompt_install_options_when_no_data(&browser, &client, &app_name, &url).await? {
+            Some(entry) => {
+                save_entry(entry).await?;
+                eprintln!("Done.");
+            }
+            None => eprintln!("Exiting without installing."),
+        }
         return Ok(());
     }
 
@@ -1594,6 +1601,45 @@ async fn prompt_manual_install_options(
         "Retry manual installation" => {
             // Recursively call manual install again
             manual_install_flow(browser, url, app_name).await
+        }
+        _ => {
+            eprintln!("Exiting without installing.");
+            Ok(None)
+        }
+    }
+}
+
+/// Prompt user for installation options when both manifest and HTML fetching failed.
+async fn prompt_install_options_when_no_data(
+    browser: &Browser,
+    client: &Client,
+    app_name: &str,
+    url: &str,
+) -> Result<Option<AppEntry>> {
+    eprintln!("\nCould not fetch manifest or page content.");
+    eprintln!("This may be due to authentication requirements or bot protection.");
+
+    let options = vec![
+        "Manual PWA installation (opens browser to install)",
+        "Create simple --app link instead",
+        "Exit without installing",
+    ];
+
+    let choice = Select::new("What would you like to do?", options).prompt()?;
+
+    match choice {
+        "Manual PWA installation (opens browser to install)" => {
+            match manual_install_flow(browser, url, app_name).await? {
+                Some(entry) => Ok(Some(entry)),
+                None => {
+                    // Manual install didn't find desktop file, offer fallback options
+                    prompt_manual_install_options(browser, url, app_name, client).await
+                }
+            }
+        }
+        "Create simple --app link instead" => {
+            let entry = create_simple_app_entry(browser, client, app_name, url).await?;
+            Ok(Some(entry))
         }
         _ => {
             eprintln!("Exiting without installing.");

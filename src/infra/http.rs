@@ -125,19 +125,6 @@ pub async fn fetch_page_html(client: &Client, url: &str) -> Result<String> {
     let resp = req.send().await.wrap_err("GET page")?;
     let status = resp.status();
     if !status.is_success() {
-        // Log error details at debug level
-        let body = resp.text().await.unwrap_or_default();
-        let preview = if body.len() > 2048 {
-            format!("{}…", &body[..2048])
-        } else {
-            body
-        };
-        debug!(
-            "fetch_page_html non-success status {} for url {}\nBody preview: {}",
-            status,
-            url,
-            preview
-        );
         return Err(eyre::eyre!("HTTP {} for {}", status, url));
     }
 
