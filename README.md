@@ -9,7 +9,7 @@ A command-line tool for installing and launching web applications (PWAs) on Linu
 - **Manage app registry** to track all your installed web applications
 - **Support for managed PWAs** via Chrome policies (requires root for system-wide installation)
 - **Simple app windows** for per-user installations (no root required)
-- **Automatic icon fetching** from dashboardicons.com
+- **Manual icon selection** with tips for finding icons at dashboardicons.com
 - **Quality gate enforcement** to maintain code quality
 
 ## Installation
@@ -33,6 +33,12 @@ wao install https://example.com --name "My App"
 
 # Install with timeout (for slow connections)
 wao install https://example.com --timeout 60
+
+# Dry run - show what would be installed without making changes
+wao install https://example.com --dry-run
+
+# Non-interactive mode - requires all inputs via arguments
+wao install https://example.com --name "My App" --non-interactive
 ```
 
 ### Launch an installed app
@@ -83,13 +89,15 @@ src/
 │   ├── filesystem.rs    # Filesystem utilities
 │   ├── http.rs          # HTTP client operations
 │   ├── policy.rs        # Chrome policy management
-│   └── registry.rs      # Registry persistence
+│   ├── registry.rs      # Registry persistence
+│   ├── registry_cache.rs # Cached registry for performance
+│   └── system_limits.rs # System resource detection
 └── app/                 # Application use cases (orchestration)
-    ├── install.rs       # (placeholder)
-    ├── launch.rs        # (placeholder)
-    ├── list.rs          # (placeholder)
-    ├── ports.rs         # (placeholder)
-    └── remove.rs        # (placeholder)
+    ├── install.rs       # Install flow and helpers
+    ├── launch.rs        # Launch flow
+    ├── list.rs          # List flow
+    ├── ports.rs         # Infrastructure traits/ports
+    └── remove.rs        # Remove flow
 ```
 
 ### Design Principles
@@ -170,6 +178,10 @@ WAO_QUALITY_GATE=1 cargo build
 - Opera
 - Iridium
 - Yandex Browser
+
+### Known Limitations
+
+**Flatpak/Snap browsers are not yet supported.** Browsers installed via Flatpak or Snap run in sandboxed environments with different paths and execution models. Support for these installation methods is planned for a future release. For now, please use natively installed browsers (e.g., from your distribution's package manager or official .deb/.rpm packages).
 
 ## License
 

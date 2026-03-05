@@ -14,17 +14,17 @@
 - [x] Commit changes
 - [x] Merge to master
 
-## Branch 3: Add --dry-run and --non-interactive Flags - CURRENT
-- [ ] Create branch
-- [ ] Add --dry-run flag to CLI
-- [ ] Implement dry-run mode for install (show what would be done)
-- [ ] Add --non-interactive flag to CLI
-- [ ] Implement non-interactive mode (fail if input missing)
-- [ ] Test both flags
-- [ ] Commit changes
-- [ ] Merge to master
+## Branch 3: Add --dry-run and --non-interactive Flags - DONE
+- [x] Create branch
+- [x] Add --dry-run flag to CLI
+- [x] Implement dry-run mode for install (show what would be done)
+- [x] Add --non-interactive flag to CLI
+- [x] Implement non-interactive mode (fail if input missing)
+- [x] Test both flags
+- [x] Commit changes
+- [x] Merge to master
 
-## Branch 4: Update README
+## Branch 4: Update README - CURRENT
 - [ ] Create branch
 - [ ] Remove "Automatic icon fetching from dashboardicons.com" mention
 - [ ] Update architecture section (app module now implemented)
