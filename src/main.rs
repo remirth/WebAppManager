@@ -213,7 +213,7 @@ async fn handle_manual_manifest_input(
 }
 
 /// Resolves the app name from manifest, override, or HTML.
-fn resolve_app_name(
+async fn resolve_app_name(
     manifest: Option<&ManifestInfo>,
     app_name_override: Option<&str>,
     html: &str,
@@ -223,12 +223,16 @@ fn resolve_app_name(
     let suggested = if let Some(name) = app_name_override {
         name.to_string()
     } else if let Some(m) = manifest {
-        m.name
-            .clone()
-            .or_else(|| m.short_name.clone())
-            .unwrap_or_else(|| guess_title_from_html(html).unwrap_or_else(|| url.to_string()))
+        // Try name/short_name first, then extract from HTML
+        if let Some(name) = m.name.clone().or_else(|| m.short_name.clone()) {
+            name
+        } else {
+            guess_title_from_html(html.to_string()).await
+                .unwrap_or_else(|| url.to_string())
+        }
     } else {
-        guess_title_from_html(html).unwrap_or_else(|| url.to_string())
+        guess_title_from_html(html.to_string()).await
+            .unwrap_or_else(|| url.to_string())
     };
 
     let app_name = if let Some(n) = name_opt {
@@ -554,7 +558,7 @@ async fn install_flow(
     }
 
     // Phase 6-8: App name resolution and validation
-    let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt)?;
+    let app_name = resolve_app_name(manifest.as_ref(), app_name_override.as_deref(), &html, &url, name_opt).await?;
 
     if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
         create_simple_app_entry(&browser, &client, &app_name, &url).await?;
@@ -746,49 +750,56 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
 }
 
 /// Parses manifest JSON into ManifestInfo.
-fn parse_manifest_json(json: &str) -> Result<ManifestInfo> {
-    let v: serde_json::Value = serde_json::from_str(json).wrap_err("parse manifest json")?;
+/// Parses manifest JSON asynchronously to avoid blocking the runtime.
+async fn parse_manifest_json(json: String) -> Result<ManifestInfo> {
+    // Use spawn_blocking for CPU-intensive JSON parsing
+    tokio::task::spawn_blocking(move || {
+        let v: serde_json::Value = serde_json::from_str(&json).wrap_err("parse manifest json")?;
 
-    let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
-    let short_name = v
-        .get("short_name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let start_url = v
-        .get("start_url")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let app_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let name = v.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let short_name = v
+            .get("short_name")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        let start_url = v
+            .get("start_url")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        let app_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
 
-    if name.is_none() && short_name.is_none() {
-        return Err(eyre!("Manifest missing name/short_name"));
-    }
+        if name.is_none() && short_name.is_none() {
+            return Err(eyre!("Manifest missing name/short_name"));
+        }
 
-    Ok(ManifestInfo {
-        name,
-        short_name,
-        start_url,
-        app_id,
-    })
+        Ok(ManifestInfo {
+            name,
+            short_name,
+            start_url,
+            app_id,
+        })
+    }).await?
 }
 
-/// Extracts manifest URL from HTML document.
-fn extract_manifest_url(html: &str, page_url: &str) -> Result<String> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse(r#"link[rel="manifest"]"#).unwrap();
+/// Extracts manifest URL from HTML document asynchronously.
+/// Uses spawn_blocking to avoid blocking the async runtime during HTML parsing.
+async fn extract_manifest_url(html: String, page_url: String) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let doc = Html::parse_document(&html);
+        let sel = Selector::parse(r#"link[rel="manifest"]"#).unwrap();
 
-    let link = doc
-        .select(&sel)
-        .next()
-        .ok_or_else(|| eyre!("No <link rel=\"manifest\">"))?;
+        let link = doc
+            .select(&sel)
+            .next()
+            .ok_or_else(|| eyre!("No <link rel=\"manifest\">"))?;
 
-    let href = link
-        .value()
-        .attr("href")
-        .ok_or_else(|| eyre!("manifest link missing href"))?;
+        let href = link
+            .value()
+            .attr("href")
+            .ok_or_else(|| eyre!("manifest link missing href"))?;
 
-    let base = Url::parse(page_url)?;
-    Ok(base.join(href)?.to_string())
+        let base = Url::parse(&page_url)?;
+        Ok(base.join(href)?.to_string())
+    }).await?
 }
 
 async fn discover_manifest_from_html(
@@ -796,7 +807,11 @@ async fn discover_manifest_from_html(
     page_url: &str,
     html: &str,
 ) -> Result<ManifestInfo> {
-    let manifest_url = extract_manifest_url(html, page_url)?;
+    // Clone strings for async operations
+    let html_owned = html.to_string();
+    let page_url_owned = page_url.to_string();
+    
+    let manifest_url = extract_manifest_url(html_owned, page_url_owned).await?;
 
     let text = client
         .get(&manifest_url)
@@ -809,7 +824,7 @@ async fn discover_manifest_from_html(
         .await
         .wrap_err("manifest read")?;
 
-    parse_manifest_json(&text)
+    parse_manifest_json(text).await
 }
 
 // Attempt to fetch /manifest.json directly at site root
@@ -824,26 +839,9 @@ async fn try_fetch_default_manifest(client: &Client, page_url: &str) -> Result<M
         .error_for_status()?
         .text()
         .await?;
-    let v: serde_json::Value = serde_json::from_str(&resp)?;
-    let name = v
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let short_name = v
-        .get("short_name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let start_url = v
-        .get("start_url")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let app_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
-    Ok(ManifestInfo {
-        name,
-        short_name,
-        start_url,
-        app_id,
-    })
+    
+    // Use async JSON parsing to avoid blocking
+    parse_manifest_json(resp).await
 }
 
 // Fetch manifest directly from a given URL
@@ -855,31 +853,9 @@ async fn try_fetch_manifest_directly(client: &Client, manifest_url: &str) -> Res
         .error_for_status()?
         .text()
         .await?;
-    let v: serde_json::Value = serde_json::from_str(&resp)?;
-    let name = v
-        .get("name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let short_name = v
-        .get("short_name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let start_url = v
-        .get("start_url")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let app_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
-
-    if name.is_none() && short_name.is_none() {
-        return Err(eyre!("Manifest missing name/short_name"));
-    }
-
-    Ok(ManifestInfo {
-        name,
-        short_name,
-        start_url,
-        app_id,
-    })
+    
+    // Use async JSON parsing to avoid blocking
+    parse_manifest_json(resp).await
 }
 
 /// Gets the default browser from xdg-settings.

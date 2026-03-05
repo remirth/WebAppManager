@@ -179,18 +179,21 @@ pub fn desktop_file_matches(
     (name_ok, matched_url, matched_appid, matched_expected_app_id, overall_ok)
 }
 
-/// Extracts a title from HTML content.
-pub fn guess_title_from_html(html: &str) -> Option<String> {
-    let doc = Html::parse_document(html);
-    let sel = Selector::parse("title").ok()?;
-    let title = doc
-        .select(&sel)
-        .next()?
-        .text()
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if title.is_empty() { None } else { Some(title) }
+/// Extracts a title from HTML content asynchronously.
+/// Uses spawn_blocking to avoid blocking the async runtime during HTML parsing.
+pub async fn guess_title_from_html(html: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let doc = Html::parse_document(&html);
+        let sel = Selector::parse("title").ok()?;
+        let title = doc
+            .select(&sel)
+            .next()?
+            .text()
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if title.is_empty() { None } else { Some(title) }
+    }).await.ok().flatten()
 }
 
 /// Checks if a desktop filename matches Chrome/Chromium PWA patterns.
@@ -254,16 +257,16 @@ mod tests {
         assert_eq!(sanitize_name(""), "app");
     }
 
-    #[test]
-    fn test_guess_title_from_html() {
-        let html = "<html><head><title>My Website</title></head><body></body></html>";
-        assert_eq!(guess_title_from_html(html), Some("My Website".to_string()));
+    #[tokio::test]
+    async fn test_guess_title_from_html() {
+        let html = "<html><head><title>My Website</title></head><body></body></html>".to_string();
+        assert_eq!(guess_title_from_html(html).await, Some("My Website".to_string()));
     }
 
-    #[test]
-    fn test_guess_title_from_html_no_title() {
-        let html = "<html><head></head><body></body></html>";
-        assert_eq!(guess_title_from_html(html), None);
+    #[tokio::test]
+    async fn test_guess_title_from_html_no_title() {
+        let html = "<html><head></head><body></body></html>".to_string();
+        assert_eq!(guess_title_from_html(html).await, None);
     }
 
     #[test]
