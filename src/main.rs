@@ -1362,15 +1362,18 @@ async fn finalize_after_install(ctx: FinalizeContext<'_>) -> Result<AppEntry> {
     // Phase 1: Poll for desktop file
     let found = poll_for_desktop_file(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, ctx.timeout, start_time).await;
 
-    // Phase 2: Shutdown browser
-    shutdown_browser_process(ctx.browser_child).await;
-
-    // Phase 3: Fallback search if needed
-    let found = if found.is_none() {
-        fallback_desktop_search(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, start_time).await
-    } else {
-        found
-    };
+    // Phase 2 & 3: Shutdown browser AND do fallback search concurrently
+    // These operations are independent - browser shutdown doesn't affect file search
+    let (found, _) = tokio::join!(
+        async {
+            if found.is_none() {
+                fallback_desktop_search(&app_dirs, ctx.app_name, ctx.url, ctx.expected_app_id, start_time).await
+            } else {
+                found
+            }
+        },
+        shutdown_browser_process(ctx.browser_child)
+    );
 
     // Phase 4: Resolve desktop file and build entry
     let (exec_cmd, desktop_file) = match resolve_desktop_file(found, ctx.user_desktop).await {
@@ -2044,18 +2047,26 @@ fn shlex_split(cmd: &str) -> Result<Vec<String>> {
 
 // Choose the best candidate by modified time, preferring files modified after start_time
 async fn pick_best_candidate(paths: &[PathBuf], start_time: SystemTime) -> Option<PathBuf> {
-    let mut newer: Vec<(PathBuf, SystemTime)> = vec![];
-    let mut all: Vec<(PathBuf, SystemTime)> = vec![];
-    for p in paths {
-        if let Ok(meta) = fs::metadata(p).await
-            && let Ok(mt) = meta.modified()
-        {
-            all.push((p.clone(), mt));
-            if mt >= start_time {
-                newer.push((p.clone(), mt));
-            }
-        }
-    }
+    use futures::stream::{self, StreamExt};
+    use crate::infra::SystemLimits;
+    
+    // Read metadata concurrently
+    let concurrency = SystemLimits::recommended_io_concurrency().min(paths.len().max(1));
+    
+    let results: Vec<_> = stream::iter(paths.iter().cloned())
+        .map(|p| async move {
+            fs::metadata(&p).await.ok()?.modified().ok().map(|mt| (p, mt))
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|r| async { r })
+        .collect()
+        .await;
+    
+    // Partition into newer and all
+    let (newer, all): (Vec<_>, Vec<_>) = results
+        .into_iter()
+        .partition(|(_, mt)| *mt >= start_time);
+    
     let pick = |mut v: Vec<(PathBuf, SystemTime)>| {
         v.sort_by_key(|(_, t)| *t);
         v.into_iter().map(|(p, _)| p).next_back()
