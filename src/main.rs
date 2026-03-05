@@ -30,6 +30,7 @@ use infra::{
 #[derive(Parser, Debug)]
 #[command(name = "WebAppOpener")]
 #[command(about = "Install and launch web apps (PWAs) on Linux")]
+#[command(version)]
 struct Cli {
     /// Enable verbose output (overrides automatic dev-mode verbosity)
     #[arg(short, long, global = true)]
@@ -44,7 +45,7 @@ struct Cli {
     trace_devtools: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -111,7 +112,21 @@ async fn main() -> Result<()> {
     color_eyre::install().ok();
     let cli = Cli::parse();
     init_tracing(&cli);
-    dispatch_command(cli.command).await
+    
+    // If no subcommand provided, show help
+    match cli.command {
+        Some(cmd) => dispatch_command(cmd).await,
+        None => {
+            eprintln!("Usage: wao <COMMAND>");
+            eprintln!("\nCommands:");
+            eprintln!("  install  Install a web app");
+            eprintln!("  launch   Launch an installed web app");
+            eprintln!("  list     List installed web apps");
+            eprintln!("  remove   Remove an installed web app");
+            eprintln!("\nUse --help for more information");
+            Ok(())
+        }
+    }
 }
 
 /// Collects initial inputs for installation.
