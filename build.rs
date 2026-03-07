@@ -217,15 +217,18 @@ fn parse_metrics_file(content: &str, _file_path: &Path) -> Option<FileMetrics> {
     if let Some(metrics) = data.get("metrics")
         && let Some(loc) = metrics.get("loc")
     {
-        file_metrics.total_lines = loc.get("sloc").and_then(serde_json::Value::as_f64).and_then(|v| {
-            // SAFETY: Line counts from rust-code-analysis should always be reasonable
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            if (0.0..=1_000_000_000.0).contains(&v) {
-                Some(v as usize)
-            } else {
-                None
-            }
-        });
+        file_metrics.total_lines = loc
+            .get("sloc")
+            .and_then(serde_json::Value::as_f64)
+            .and_then(|v| {
+                // SAFETY: Line counts from rust-code-analysis should always be reasonable
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                if (0.0..=1_000_000_000.0).contains(&v) {
+                    Some(v as usize)
+                } else {
+                    None
+                }
+            });
     }
 
     if let Some(spaces) = data.get("spaces").and_then(|s| s.as_array()) {
@@ -472,11 +475,7 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
         "- Cognitive complexity: {} (warning: {})",
         THRESHOLDS.cognitive_max, THRESHOLDS.cognitive_warning
     );
-    let _ = writeln!(
-        md,
-        "- Number of arguments: {}",
-        THRESHOLDS.nargs_max
-    );
+    let _ = writeln!(md, "- Number of arguments: {}", THRESHOLDS.nargs_max);
 
     // Generate timestamped filename: report-YYYYMMDD-HHMMSS.md
     let timestamp_compact = current_timestamp_compact();
@@ -551,8 +550,11 @@ fn generate_json_output(report: &QualityReport, output_dir: &Path) {
     // Generate timestamped JSON filename: report-YYYYMMDD-HHMMSS.json
     let timestamp_compact = current_timestamp_compact();
     let timestamped_path = output_dir.join(format!("report-{timestamp_compact}.json"));
-    fs::write(&timestamped_path, serde_json::to_string_pretty(&output).unwrap())
-        .expect("Failed to write timestamped JSON output");
+    fs::write(
+        &timestamped_path,
+        serde_json::to_string_pretty(&output).unwrap(),
+    )
+    .expect("Failed to write timestamped JSON output");
 
     // Create/update symlink to latest JSON
     let symlink_path = output_dir.join("latest.json");
@@ -575,7 +577,10 @@ fn current_timestamp_compact() -> String {
 
     let now = SystemTime::now();
     let since_epoch = now.duration_since(UNIX_EPOCH).expect("Time went backwards");
-    let secs: i64 = since_epoch.as_secs().try_into().expect("Timestamp too large");
+    let secs: i64 = since_epoch
+        .as_secs()
+        .try_into()
+        .expect("Timestamp too large");
 
     // Format as YYYYMMDD-HHMMSS for compact filenames
     let datetime = chrono::DateTime::from_timestamp(secs, 0).expect("Invalid timestamp");
@@ -588,7 +593,10 @@ fn current_timestamp() -> String {
 
     let now = SystemTime::now();
     let since_epoch = now.duration_since(UNIX_EPOCH).expect("Time went backwards");
-    let secs: i64 = since_epoch.as_secs().try_into().expect("Timestamp too large");
+    let secs: i64 = since_epoch
+        .as_secs()
+        .try_into()
+        .expect("Timestamp too large");
 
     // Format as YYYY-MM-DD HH:MM:SS
     let datetime = chrono::DateTime::from_timestamp(secs, 0).expect("Invalid timestamp");
@@ -607,15 +615,18 @@ fn cleanup_old_reports(output_dir: &Path, keep_last: usize) {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
             // Match both report-YYYYMMDD-HHMMSS.md and report-YYYYMMDD-HHMMSS.json
-            let ext_matches = path.extension()
+            let ext_matches = path
+                .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("json"));
-            if file_name.starts_with("report-") && !file_name.starts_with("report.md")
+            if file_name.starts_with("report-")
+                && !file_name.starts_with("report.md")
                 && ext_matches
                 && let Ok(metadata) = entry.metadata()
-                    && let Ok(modified) = metadata.modified() {
-                        report_files.push((path, modified));
-                    }
+                && let Ok(modified) = metadata.modified()
+            {
+                report_files.push((path, modified));
+            }
         }
     }
 

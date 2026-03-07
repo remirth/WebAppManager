@@ -30,7 +30,7 @@ impl RegistryCache {
     /// Load or create a new registry cache.
     pub async fn load() -> Result<Self> {
         let path = Self::registry_path()?;
-        
+
         let apps = if path.exists() {
             debug!("Loading registry from {}", path.display());
             let data = fs::read_to_string(&path).await?;
@@ -40,14 +40,14 @@ impl RegistryCache {
             debug!("Creating new registry");
             Arc::new(DashMap::new())
         };
-        
+
         Ok(Self {
             apps,
             dirty: Arc::new(RwLock::new(false)),
             path,
         })
     }
-    
+
     /// Get the registry file path.
     fn registry_path() -> Result<PathBuf> {
         use directories::ProjectDirs;
@@ -75,7 +75,7 @@ impl RegistryCache {
             path,
         })
     }
-    
+
     /// Save a single entry to the cache (marks as dirty).
     pub async fn save_entry(&self, entry: AppEntry) {
         let key = entry.name.to_lowercase();
@@ -83,12 +83,12 @@ impl RegistryCache {
         *self.dirty.write().await = true;
         debug!("Entry saved to cache (dirty flag set)");
     }
-    
+
     /// Get an entry by name (case-insensitive).
     pub fn get(&self, name: &str) -> Option<AppEntry> {
         self.apps.get(&name.to_lowercase()).map(|e| e.clone())
     }
-    
+
     /// Remove an entry by name.
     pub async fn remove(&self, name: &str) -> Option<AppEntry> {
         let result = self.apps.remove(&name.to_lowercase()).map(|(_, v)| v);
@@ -98,65 +98,69 @@ impl RegistryCache {
         }
         result
     }
-    
+
     /// Get all entries.
     pub fn get_all(&self) -> Vec<AppEntry> {
         self.apps.iter().map(|e| e.clone()).collect()
     }
-    
+
     /// Check if cache has unsaved changes.
     pub async fn is_dirty(&self) -> bool {
         *self.dirty.read().await
     }
-    
+
     /// Flush changes to disk if dirty.
     pub async fn flush(&self) -> Result<()> {
         if !self.is_dirty().await {
             return Ok(());
         }
-        
+
         debug!("Flushing registry to disk...");
-        
+
         // Collect entries
         let reg = Registry {
-            apps: self.apps.iter().map(|e| (e.key().clone(), e.clone())).collect(),
+            apps: self
+                .apps
+                .iter()
+                .map(|e| (e.key().clone(), e.clone()))
+                .collect(),
         };
-        
+
         // Ensure directory exists
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).await?;
         }
-        
+
         // Write to file
         fs::write(&self.path, serde_json::to_vec_pretty(&reg)?).await?;
-        
+
         *self.dirty.write().await = false;
         debug!("Registry flushed successfully");
-        
+
         Ok(())
     }
-    
+
     /// Force reload from disk.
     pub async fn reload(&self) -> Result<()> {
         debug!("Reloading registry from disk...");
-        
+
         if !self.path.exists() {
             self.apps.clear();
             *self.dirty.write().await = false;
             return Ok(());
         }
-        
+
         let data = fs::read_to_string(&self.path).await?;
         let reg: Registry = serde_json::from_str(&data)?;
-        
+
         self.apps.clear();
         for (k, v) in reg.apps {
             self.apps.insert(k, v);
         }
-        
+
         *self.dirty.write().await = false;
         debug!("Registry reloaded successfully");
-        
+
         Ok(())
     }
 }
@@ -166,9 +170,10 @@ impl Drop for RegistryCache {
         // Note: We can't do async work in Drop, but we can warn if dirty
         // In practice, the cache should be explicitly flushed before dropping
         if let Ok(dirty) = self.dirty.try_read()
-            && *dirty {
-                warn!("RegistryCache dropped with unsaved changes!");
-            }
+            && *dirty
+        {
+            warn!("RegistryCache dropped with unsaved changes!");
+        }
     }
 }
 
