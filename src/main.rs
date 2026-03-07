@@ -36,14 +36,6 @@ struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
 
-    /// Trace HTTP fetches (dump response body on errors)
-    #[arg(long, global = true)]
-    trace_fetch: bool,
-
-    /// Trace `DevTools` protocol (dump CDP HTTP/WS traffic)
-    #[arg(long, global = true)]
-    trace_devtools: bool,
-
     /// Non-interactive mode (fail if user input required)
     #[arg(long, global = true)]
     non_interactive: bool,
