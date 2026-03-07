@@ -36,7 +36,7 @@ pub fn http_client(ua: &str) -> Client {
 pub async fn make_user_agent(browser: &Browser) -> String {
     let exe = browser.exe.clone();
     let cache = get_version_cache();
-    
+
     // Check cache first
     if let Some(cached) = cache.get(&exe) {
         let cached_version = cached.value().clone();
@@ -46,17 +46,17 @@ pub async fn make_user_agent(browser: &Browser) -> String {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{cached_version} Safari/537.36"
         );
     }
-    
+
     // Clone exe for caching later
     let exe_for_cache = exe.clone();
-    
+
     // Spawn the process execution in a blocking thread
     let version_result = tokio::task::spawn_blocking(move || {
         let output = std::process::Command::new(&exe)
             .arg("--version")
             .output()
             .ok();
-        
+
         output
             .as_ref()
             .and_then(|o| {
@@ -68,21 +68,20 @@ pub async fn make_user_agent(browser: &Browser) -> String {
             })
             .and_then(|s| {
                 s.split_whitespace()
-                    .find(|t| {
-                        t.chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_digit())
-                    })
+                    .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
                     .map(std::string::ToString::to_string)
             })
-    }).await.ok().flatten();
-    
+    })
+    .await
+    .ok()
+    .flatten();
+
     let ver = version_result.unwrap_or_else(|| "121.0.0.0".to_string());
-    
+
     // Cache the version for future use
     cache.insert(exe_for_cache, ver.clone());
     debug!("Cached browser version for {}", browser.name);
-    
+
     // Build a Chromium UA
     format!(
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36"

@@ -16,7 +16,7 @@ impl SystemLimits {
     /// Get the file descriptor limit (soft limit).
     #[cfg(unix)]
     pub fn file_descriptor_limit() -> Option<usize> {
-        use nix::sys::resource::{getrlimit, Resource};
+        use nix::sys::resource::{Resource, getrlimit};
         getrlimit(Resource::RLIMIT_NOFILE)
             .ok()
             .and_then(|(soft, _)| soft.try_into().ok())
@@ -122,16 +122,14 @@ where
     E: Send + 'static,
 {
     use std::sync::Arc;
-    
+
     let processor = Arc::new(processor);
     let handles: Vec<_> = items
         .into_iter()
         .map(|item| {
             let item_clone = item.clone();
             let proc = Arc::clone(&processor);
-            tokio::task::spawn_blocking(move || {
-                (item_clone, proc(item))
-            })
+            tokio::task::spawn_blocking(move || (item_clone, proc(item)))
         })
         .collect();
 
@@ -179,21 +177,18 @@ mod tests {
     #[tokio::test]
     async fn test_process_concurrent_collects_all_results() {
         let items: Vec<i32> = vec![1, 2, 3, 4, 5];
-        
-        let results = process_concurrent(
-            items,
-            3,
-            |item| async move {
-                if item % 2 == 0 {
-                    Ok(item * 2)
-                } else {
-                    Err(format!("Odd number: {}", item))
-                }
+
+        let results = process_concurrent(items, 3, |item| async move {
+            if item % 2 == 0 {
+                Ok(item * 2)
+            } else {
+                Err(format!("Odd number: {}", item))
             }
-        ).await;
+        })
+        .await;
 
         assert_eq!(results.successes.len(), 2); // 2, 4
-        assert_eq!(results.failures.len(), 3);  // 1, 3, 5
+        assert_eq!(results.failures.len(), 3); // 1, 3, 5
         assert!(results.successes.contains(&4));
         assert!(results.successes.contains(&8));
     }
