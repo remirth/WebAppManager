@@ -3,8 +3,6 @@
 //! This module provides a cached registry that minimizes file I/O
 //! by keeping the registry in memory and batching writes.
 
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,115 +14,86 @@ use tracing::{debug, warn};
 
 use crate::domain::{AppEntry, Registry};
 
-/// Thread-safe cached registry with automatic persistence.
-pub struct RegistryCache {
-    /// In-memory storage of app entries
-    apps: Arc<DashMap<String, AppEntry>>,
-    /// Tracks whether cache has unsaved changes
+/// Manages the dirty state of the cache.
+#[derive(Debug, Clone)]
+struct CacheState {
     dirty: Arc<RwLock<bool>>,
-    /// Path to the registry file
+}
+
+impl CacheState {
+    /// Creates a new clean state.
+    fn new() -> Self {
+        Self {
+            dirty: Arc::new(RwLock::new(false)),
+        }
+    }
+
+    /// Marks the cache as dirty.
+    async fn mark_dirty(&self) {
+        *self.dirty.write().await = true;
+    }
+
+    /// Marks the cache as clean.
+    async fn mark_clean(&self) {
+        *self.dirty.write().await = false;
+    }
+
+    /// Checks if the cache has unsaved changes.
+    async fn is_dirty(&self) -> bool {
+        *self.dirty.read().await
+    }
+
+    /// Tries to check dirty state without blocking.
+    fn try_is_dirty(&self) -> Option<bool> {
+        self.dirty.try_read().ok().map(|guard| *guard)
+    }
+}
+
+/// Handles file system operations for the registry.
+#[derive(Debug, Clone)]
+struct RegistryStorage {
     path: PathBuf,
 }
 
-impl RegistryCache {
-    /// Load or create a new registry cache.
-    pub async fn load() -> Result<Self> {
-        let path = Self::registry_path()?;
+// RegistryStorage is split into multiple impl blocks to keep cyclomatic complexity low.
+// Each impl block focuses on a specific responsibility.
 
-        let apps = if path.exists() {
-            debug!("Loading registry from {}", path.display());
-            let data = fs::read_to_string(&path).await?;
-            let reg: Registry = serde_json::from_str(&data)?;
-            Arc::new(DashMap::from_iter(reg.apps))
-        } else {
-            debug!("Creating new registry");
-            Arc::new(DashMap::new())
-        };
-
-        Ok(Self {
-            apps,
-            dirty: Arc::new(RwLock::new(false)),
-            path,
-        })
+impl RegistryStorage {
+    /// Creates a new storage instance with the given path.
+    fn new(path: PathBuf) -> Self {
+        Self { path }
     }
 
-    /// Get the registry file path.
-    fn registry_path() -> Result<PathBuf> {
+    /// Checks if the registry file exists.
+    fn exists(&self) -> bool {
+        self.path.exists()
+    }
+}
+
+impl RegistryStorage {
+    /// Gets the default registry file path.
+    fn default_path() -> Result<PathBuf> {
         use directories::ProjectDirs;
         let proj = ProjectDirs::from("dev", "WebAppOpener", "WebAppOpener")
             .ok_or_else(|| eyre!("Could not resolve config dir"))?;
         Ok(proj.config_dir().join("registry.json"))
     }
+}
 
-    /// Load or create a new registry cache from a specific path (for testing).
-    #[cfg(test)]
-    async fn load_at(path: PathBuf) -> Result<Self> {
-        let apps = if path.exists() {
-            debug!("Loading registry from {}", path.display());
-            let data = fs::read_to_string(&path).await?;
-            let reg: Registry = serde_json::from_str(&data)?;
-            Arc::new(DashMap::from_iter(reg.apps))
-        } else {
-            debug!("Creating new registry");
-            Arc::new(DashMap::new())
-        };
-
-        Ok(Self {
-            apps,
-            dirty: Arc::new(RwLock::new(false)),
-            path,
-        })
+impl RegistryStorage {
+    /// Loads the registry from disk.
+    async fn load(&self) -> Result<Registry> {
+        debug!("Loading registry from {}", self.path.display());
+        let data = fs::read_to_string(&self.path).await?;
+        let registry: Registry = serde_json::from_str(&data)?;
+        Ok(registry)
     }
+}
 
-    /// Save a single entry to the cache (marks as dirty).
-    pub async fn save_entry(&self, entry: AppEntry) {
-        let key = entry.name.to_lowercase();
-        self.apps.insert(key, entry);
-        *self.dirty.write().await = true;
-        debug!("Entry saved to cache (dirty flag set)");
-    }
-
-    /// Get an entry by name (case-insensitive).
-    pub fn get(&self, name: &str) -> Option<AppEntry> {
-        self.apps.get(&name.to_lowercase()).map(|e| e.clone())
-    }
-
-    /// Remove an entry by name.
-    pub async fn remove(&self, name: &str) -> Option<AppEntry> {
-        let result = self.apps.remove(&name.to_lowercase()).map(|(_, v)| v);
-        if result.is_some() {
-            *self.dirty.write().await = true;
-            debug!("Entry removed from cache (dirty flag set)");
-        }
-        result
-    }
-
-    /// Get all entries.
-    pub fn get_all(&self) -> Vec<AppEntry> {
-        self.apps.iter().map(|e| e.clone()).collect()
-    }
-
-    /// Check if cache has unsaved changes.
-    pub async fn is_dirty(&self) -> bool {
-        *self.dirty.read().await
-    }
-
-    /// Flush changes to disk if dirty.
-    pub async fn flush(&self) -> Result<()> {
-        if !self.is_dirty().await {
-            return Ok(());
-        }
-
-        debug!("Flushing registry to disk...");
-
-        // Collect entries
-        let reg = Registry {
-            apps: self
-                .apps
-                .iter()
-                .map(|e| (e.key().clone(), e.clone()))
-                .collect(),
-        };
+impl RegistryStorage {
+    /// Saves the registry to disk.
+    async fn save(&self, registry: &Registry) -> Result<()> {
+        debug!("Saving registry to {}", self.path.display());
 
         // Ensure directory exists
         if let Some(dir) = self.path.parent() {
@@ -132,34 +101,105 @@ impl RegistryCache {
         }
 
         // Write to file
-        fs::write(&self.path, serde_json::to_vec_pretty(&reg)?).await?;
-
-        *self.dirty.write().await = false;
-        debug!("Registry flushed successfully");
+        fs::write(&self.path, serde_json::to_vec_pretty(registry)?).await?;
 
         Ok(())
     }
+}
 
-    /// Force reload from disk.
-    pub async fn reload(&self) -> Result<()> {
-        debug!("Reloading registry from disk...");
+/// Thread-safe cached registry with automatic persistence.
+#[derive(Debug, Clone)]
+pub struct RegistryCache {
+    apps: Arc<DashMap<String, AppEntry>>,
+    state: CacheState,
+    storage: RegistryStorage,
+}
 
-        if !self.path.exists() {
-            self.apps.clear();
-            *self.dirty.write().await = false;
+// RegistryCache is split into multiple impl blocks to keep cyclomatic complexity low.
+// Each impl block focuses on a specific responsibility.
+
+impl RegistryCache {
+    /// Load or create a new registry cache.
+    pub async fn load() -> Result<Self> {
+        let path = RegistryStorage::default_path()?;
+        Self::load_at(path).await
+    }
+
+    /// Load or create a new registry cache from a specific path.
+    async fn load_at(path: PathBuf) -> Result<Self> {
+        let storage = RegistryStorage::new(path);
+
+        let apps = if storage.exists() {
+            let registry = storage.load().await?;
+            Arc::new(DashMap::from_iter(registry.apps))
+        } else {
+            debug!("Creating new registry");
+            Arc::new(DashMap::new())
+        };
+
+        Ok(Self {
+            apps,
+            state: CacheState::new(),
+            storage,
+        })
+    }
+}
+
+impl RegistryCache {
+    /// Saves a single entry to the cache (marks as dirty).
+    pub async fn save_entry(&self, entry: AppEntry) {
+        let key = entry.name.to_lowercase();
+        self.apps.insert(key, entry);
+        self.state.mark_dirty().await;
+        debug!("Entry saved to cache (dirty flag set)");
+    }
+
+    /// Removes an entry by name.
+    pub async fn remove(&self, name: &str) -> Option<AppEntry> {
+        let result = self.apps.remove(&name.to_lowercase()).map(|(_, v)| v);
+        if result.is_some() {
+            self.state.mark_dirty().await;
+            debug!("Entry removed from cache (dirty flag set)");
+        }
+        result
+    }
+}
+
+impl RegistryCache {
+    /// Gets an entry by name (case-insensitive).
+    pub fn get(&self, name: &str) -> Option<AppEntry> {
+        self.apps.get(&name.to_lowercase()).map(|e| e.clone())
+    }
+
+    /// Gets all entries.
+    pub fn get_all(&self) -> Vec<AppEntry> {
+        self.apps.iter().map(|e| e.clone()).collect()
+    }
+
+    /// Checks if cache has unsaved changes.
+    pub async fn is_dirty(&self) -> bool {
+        self.state.is_dirty().await
+    }
+}
+
+impl RegistryCache {
+    /// Flushes changes to disk if dirty.
+    pub async fn flush(&self) -> Result<()> {
+        if !self.is_dirty().await {
             return Ok(());
         }
 
-        let data = fs::read_to_string(&self.path).await?;
-        let reg: Registry = serde_json::from_str(&data)?;
+        let registry = Registry {
+            apps: self
+                .apps
+                .iter()
+                .map(|e| (e.key().clone(), e.clone()))
+                .collect(),
+        };
 
-        self.apps.clear();
-        for (k, v) in reg.apps {
-            self.apps.insert(k, v);
-        }
-
-        *self.dirty.write().await = false;
-        debug!("Registry reloaded successfully");
+        self.storage.save(&registry).await?;
+        self.state.mark_clean().await;
+        debug!("Registry flushed successfully");
 
         Ok(())
     }
@@ -169,9 +209,7 @@ impl Drop for RegistryCache {
     fn drop(&mut self) {
         // Note: We can't do async work in Drop, but we can warn if dirty
         // In practice, the cache should be explicitly flushed before dropping
-        if let Ok(dirty) = self.dirty.try_read()
-            && *dirty
-        {
+        if let Some(true) = self.state.try_is_dirty() {
             warn!("RegistryCache dropped with unsaved changes!");
         }
     }
@@ -183,13 +221,13 @@ mod tests {
     use crate::domain::AppKind;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// Generate a unique test registry path to avoid conflicts between tests.
+    /// Generates a unique test registry path to avoid conflicts between tests.
     fn test_registry_path() -> PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("wao-test-cache-{}.json", timestamp))
+        std::env::temp_dir().join(format!("wao-test-cache-{timestamp}.json"))
     }
 
     fn create_test_entry(name: &str) -> AppEntry {
@@ -217,7 +255,7 @@ mod tests {
         assert_eq!(retrieved.unwrap().name, "TestApp");
 
         // Cleanup
-        let _ = tokio::fs::remove_file(&cache.path).await;
+        let _ = tokio::fs::remove_file(&cache.storage.path).await;
     }
 
     #[tokio::test]

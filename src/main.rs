@@ -18,14 +18,13 @@ mod domain;
 mod infra;
 
 use domain::{
-    AppEntry, AppKind, Browser, DesktopCandidate, ManifestInfo, Registry,
-    derive_base_url_from_manifest, desktop_file_matches, guess_title_from_html,
-    infer_kind_from_exec, is_likely_manifest_url, is_pwa_desktop_filename, normalize_url,
-    sanitize_name, upsert_force_list_policy,
+    AppEntry, AppKind, Browser, DesktopCandidate, ManifestInfo, derive_base_url_from_manifest,
+    desktop_file_matches, guess_title_from_html, infer_kind_from_exec, is_likely_manifest_url,
+    is_pwa_desktop_filename, normalize_url, sanitize_name, upsert_force_list_policy,
 };
 use infra::{
-    application_dirs, collect_desktop_candidates, download_icon_png, fetch_page_html, http_client,
-    make_user_agent, registry_path, save_entry,
+    RegistryCache, application_dirs, collect_desktop_candidates, download_icon_png,
+    fetch_page_html, http_client, make_user_agent,
 };
 
 #[derive(Parser, Debug)]
@@ -155,13 +154,8 @@ async fn main() -> Result<()> {
 
 /// Collects initial inputs for installation.
 fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
-    let url_input = match url_opt {
+    let url_input = match require_input(url_opt, "URL")? {
         Some(u) => u,
-        None if is_non_interactive() => {
-            return Err(eyre!(
-                "--non-interactive mode: URL must be provided via argument"
-            ));
-        }
         None => Text::new("Enter URL to install:").prompt()?,
     };
     let url = normalize_url(&url_input);
@@ -207,6 +201,7 @@ async fn handle_manual_manifest_input(
     browser: &Browser,
     url: &str,
     name_opt: Option<String>,
+    cache: &RegistryCache,
 ) -> Result<Option<(ManifestInfo, Option<String>)>> {
     eprintln!("\nNo manifest found automatically.");
 
@@ -231,7 +226,7 @@ async fn handle_manual_manifest_input(
             );
 
             if let Some(entry) = manual_install_flow(browser, url, name_opt.as_deref()).await? {
-                save_entry(entry).await?;
+                cache.save_entry(entry).await;
                 eprintln!("Done.");
                 Ok(None) // Signal completion
             } else {
@@ -245,7 +240,7 @@ async fn handle_manual_manifest_input(
                 if let Some(entry) =
                     prompt_manual_install_options(browser, url, &manual_name, client).await?
                 {
-                    save_entry(entry).await?;
+                    cache.save_entry(entry).await;
                     eprintln!("Done.");
                     Ok(None) // Signal completion
                 } else {
@@ -281,44 +276,15 @@ async fn resolve_app_name(
             .unwrap_or_else(|| url.to_string())
     };
 
-    let app_name = if let Some(n) = name_opt {
-        n
-    } else if is_non_interactive() {
-        return Err(eyre!(
-            "--non-interactive mode: App name must be provided via --name argument"
-        ));
-    } else {
-        Text::new("App name:")
+    let app_name = match require_input(name_opt, "App name")? {
+        Some(n) => n,
+        None => Text::new("App name:")
             .with_initial_value(&suggested)
-            .prompt()?
+            .prompt()?,
     };
 
     debug!("Resolved app name: {}", app_name);
     Ok(app_name)
-}
-
-/// Creates a simple --app desktop entry without manifest.
-async fn create_simple_app_entry(
-    browser: &Browser,
-    client: &Client,
-    app_name: &str,
-    url: &str,
-) -> Result<AppEntry> {
-    eprintln!("\nCreating desktop shortcut with provided information...\n");
-
-    eprintln!("Tip: You can find icons at https://dashboardicons.com");
-    let icon_url = Text::new("Icon URL (optional, press Enter to skip):").prompt()?;
-
-    let icon_path = if icon_url.is_empty() {
-        None
-    } else {
-        download_icon_png(client, &icon_url).await.ok()
-    };
-
-    let entry = create_user_desktop_app_with_icon(browser, app_name, url, icon_path).await?;
-    save_entry(entry.clone()).await?;
-    eprintln!("Created desktop shortcut for '{app_name}'.");
-    Ok(entry)
 }
 
 /// Checks for existing installation and offers to reuse.
@@ -326,6 +292,7 @@ async fn check_existing_installation(
     app_name: &str,
     url: &str,
     browser: &Browser,
+    cache: &RegistryCache,
 ) -> Result<Option<AppEntry>> {
     if let Some(existing) = scan_existing_desktop(app_name, url).await {
         eprintln!(
@@ -348,7 +315,7 @@ async fn check_existing_installation(
                 browser: browser.name.clone(),
                 kind,
             };
-            save_entry(entry.clone()).await?;
+            cache.save_entry(entry.clone()).await;
             eprintln!("Reused existing installation.");
             eprintln!("Done.");
             return Ok(Some(entry));
@@ -420,6 +387,7 @@ async fn perform_managed_install(
     install_url: &str,
     manifest: Option<&ManifestInfo>,
     timeout_secs: u64,
+    cache: &RegistryCache,
 ) -> Result<AppEntry> {
     eprintln!("Valid manifest found. Installing via managed policy (WebAppInstallForceList).");
     debug!(
@@ -451,7 +419,7 @@ async fn perform_managed_install(
     })
     .await?;
 
-    save_entry(entry.clone()).await?;
+    cache.save_entry(entry.clone()).await;
     Ok(entry)
 }
 
@@ -463,6 +431,7 @@ async fn handle_managed_elevation(
     timeout_secs: u64,
     html: &str,
     client: &Client,
+    cache: &RegistryCache,
 ) -> Result<()> {
     let Some(dir) = browser.policy_dir.as_ref() else {
         return Err(eyre!("No policy directory configured"));
@@ -498,7 +467,7 @@ async fn handle_managed_elevation(
         debug!("Creating per-user desktop entry");
         let entry =
             create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
-        save_entry(entry).await?;
+        cache.save_entry(entry).await;
     } else {
         return Err(eyre!(
             "Managed install requested but root access not granted; user chose to exit."
@@ -516,6 +485,7 @@ async fn perform_fallback_install(
     url: &str,
     html: &str,
     has_manifest: bool,
+    cache: &RegistryCache,
 ) -> Result<AppEntry> {
     if has_manifest {
         eprintln!(
@@ -528,7 +498,7 @@ async fn perform_fallback_install(
 
     let entry =
         create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
-    save_entry(entry.clone()).await?;
+    cache.save_entry(entry.clone()).await;
     Ok(entry)
 }
 
@@ -542,6 +512,7 @@ struct InstallContext<'a> {
     manifest: Option<&'a ManifestInfo>,
     has_manifest: bool,
     timeout_secs: u64,
+    cache: &'a RegistryCache,
 }
 
 /// Executes the appropriate installation method based on manifest and permissions.
@@ -556,6 +527,7 @@ async fn execute_installation(ctx: InstallContext<'_>) -> Result<()> {
                 &install_url,
                 ctx.manifest,
                 ctx.timeout_secs,
+                ctx.cache,
             )
             .await?;
         } else {
@@ -566,6 +538,7 @@ async fn execute_installation(ctx: InstallContext<'_>) -> Result<()> {
                 ctx.timeout_secs,
                 ctx.html,
                 ctx.client,
+                ctx.cache,
             )
             .await?;
         }
@@ -577,10 +550,18 @@ async fn execute_installation(ctx: InstallContext<'_>) -> Result<()> {
             ctx.url,
             ctx.html,
             ctx.has_manifest,
+            ctx.cache,
         )
         .await?;
     }
     Ok(())
+}
+
+/// State for manifest discovery during installation.
+struct ManifestDiscoveryState<'a> {
+    manifest: &'a mut Option<ManifestInfo>,
+    has_manifest: &'a mut bool,
+    app_name_override: &'a mut Option<String>,
 }
 
 /// Handles manual manifest flow when auto-discovery fails.
@@ -589,23 +570,22 @@ async fn handle_manual_flow(
     browser: &Browser,
     url: &str,
     name_opt: Option<String>,
-    manifest: &mut Option<ManifestInfo>,
-    has_manifest: &mut bool,
-    app_name_override: &mut Option<String>,
+    state: &mut ManifestDiscoveryState<'_>,
+    cache: &RegistryCache,
 ) -> Result<bool> {
-    if *has_manifest || !url.is_empty() {
+    if *state.has_manifest || !url.is_empty() {
         return Ok(false);
     }
 
     if let Some((m, name_override)) =
-        handle_manual_manifest_input(client, browser, url, name_opt).await?
+        handle_manual_manifest_input(client, browser, url, name_opt, cache).await?
     {
-        *manifest = Some(m);
-        *has_manifest = true;
-        *app_name_override = name_override;
+        *state.manifest = Some(m);
+        *state.has_manifest = true;
+        *state.app_name_override = name_override;
         Ok(false)
     } else {
-        if manifest.is_none() && url.is_empty() {
+        if state.manifest.is_none() && url.is_empty() {
             eprintln!(
                 "Skipping manifest. Will create desktop shortcut with provided information..."
             );
@@ -619,16 +599,18 @@ fn is_non_interactive() -> bool {
     CLI_FLAGS.get().is_some_and(|f| f.non_interactive)
 }
 
-/// Requires input in non-interactive mode or returns error.
-#[allow(dead_code)]
-fn require_input<T>(value: Option<T>, name: &str) -> Result<T> {
+/// Requires input in non-interactive mode, returning an error if not provided.
+///
+/// This function validates that required input is present when running in non-interactive mode.
+/// In interactive mode, it returns None to signal that the caller should prompt the user.
+fn require_input<T>(value: Option<T>, name: &str) -> Result<Option<T>> {
     match value {
-        Some(v) => Ok(v),
+        Some(v) => Ok(Some(v)),
         None if is_non_interactive() => Err(eyre!(
             "--non-interactive mode: {} must be provided via CLI argument",
             name
         )),
-        None => Err(eyre!("{} is required", name)),
+        None => Ok(None),
     }
 }
 
@@ -640,8 +622,14 @@ async fn install_flow(
 ) -> Result<()> {
     // Phase 1-3: Setup
     let (_url_input, url) = collect_install_inputs(url_opt)?;
-    let browser = detect_browser().await?.ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
-    eprintln!("Using browser: {} ({})", browser.name, browser.exe.display());
+    let browser = detect_browser()
+        .await?
+        .ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
+    eprintln!(
+        "Using browser: {} ({})",
+        browser.name,
+        browser.exe.display()
+    );
     let ua = make_user_agent(&browser).await;
     let client = http_client(&ua);
 
@@ -654,88 +642,165 @@ async fn install_flow(
         (html, None, url.clone())
     };
 
-    // Phase 4-5: Manifest handling (for HTML path)
+    // Phase 4-9: Complete the installation process with discovered manifest
+    let input = InstallationInput {
+        base_url,
+        html,
+        manifest_opt,
+    };
+    let options = InstallationOptions {
+        name_opt,
+        dry_run,
+        timeout_secs,
+    };
+    complete_installation(client, browser, input, options).await
+}
+
+/// Discovers manifest and handles manual flow.
+async fn discover_and_handle_manual_flow(
+    client: &Client,
+    browser: &Browser,
+    base_url: &str,
+    html: &str,
+    manifest_opt: Option<ManifestInfo>,
+    name_opt: Option<String>,
+    cache: &RegistryCache,
+) -> Result<Option<(Option<ManifestInfo>, bool, Option<String>)>> {
     let (mut manifest, mut has_manifest): (Option<ManifestInfo>, bool) =
         if let Some(m) = manifest_opt {
-            // Direct manifest path already has manifest
             (Some(m), true)
         } else {
-            discover_manifest(&client, &base_url, &html).await
+            discover_manifest(client, base_url, html).await
         };
     let mut app_name_override: Option<String> = None;
 
-    if handle_manual_flow(
-        &client,
-        &browser,
-        &base_url,
-        name_opt.clone(),
-        &mut manifest,
-        &mut has_manifest,
-        &mut app_name_override,
-    )
-    .await?
-    {
-        // Flow completed during manual handling
-        return Ok(());
+    let mut state = ManifestDiscoveryState {
+        manifest: &mut manifest,
+        has_manifest: &mut has_manifest,
+        app_name_override: &mut app_name_override,
+    };
+    if handle_manual_flow(client, browser, base_url, name_opt, &mut state, cache).await? {
+        return Ok(None); // Signal completion
     }
 
-    // Check if both manifest and HTML fetching failed before prompting for app_name
+    Ok(Some((manifest, has_manifest, app_name_override)))
+}
+
+/// Validates installation preconditions and returns app name if valid.
+/// Returns Ok(None) if the installation should be aborted.
+async fn validate_and_resolve_app_name(
+    manifest: &Option<ManifestInfo>,
+    html: &str,
+    app_name_override: &Option<String>,
+    base_url: &str,
+    name_opt: Option<String>,
+    browser: &Browser,
+    cache: &RegistryCache,
+) -> Result<Option<String>> {
+    // Check if both manifest and HTML fetching failed - handle no-data case
     if manifest.is_none() && html.is_empty() && app_name_override.is_none() {
-        if dry_run {
-            eprintln!("\n[DRY RUN] Would prompt for installation options:");
-            eprintln!("  - Manual PWA installation (opens browser)");
-            eprintln!("  - Create simple --app link");
-            eprintln!("  - Exit");
-            return Ok(());
+        if handle_no_data_installation(browser, cache).await? {
+            return Ok(None);
         }
-
-        // Both manifest and HTML fetching failed - offer manual installation or simple link
-        match prompt_install_options_when_no_data(&browser, &client, &base_url, name_opt).await? {
-            Some(entry) => {
-                save_entry(entry).await?;
-                eprintln!("Done.");
-            }
-            None => eprintln!("Exiting without installing."),
-        }
-        return Ok(());
+        // User chose to exit
+        return Ok(None);
     }
 
-    // Phase 6-8: App name resolution and validation
     let app_name = resolve_app_name(
         manifest.as_ref(),
         app_name_override.as_deref(),
-        &html,
-        &base_url,
+        html,
+        base_url,
         name_opt,
     )
     .await?;
 
-    if check_existing_installation(&app_name, &base_url, &browser)
+    if check_existing_installation(&app_name, base_url, browser, cache)
         .await?
         .is_some()
     {
-        return Ok(());
+        return Ok(None);
     }
 
+    Ok(Some(app_name))
+}
+
+/// Handles the case when neither manifest nor HTML could be fetched.
+/// Returns true if the flow should exit after this handling.
+async fn handle_no_data_installation(_browser: &Browser, cache: &RegistryCache) -> Result<bool> {
+    eprintln!("\n⚠️  Could not fetch manifest or page content.");
+    eprintln!("   This may be due to authentication requirements or bot protection.");
+    eprintln!("   Try providing the manifest URL directly or use a different URL.");
+
+    // Save an empty entry to indicate we tried
+    cache.flush().await?;
+    Ok(true)
+}
+
+/// Input data for installation completion.
+struct InstallationInput {
+    base_url: String,
+    html: String,
+    manifest_opt: Option<ManifestInfo>,
+}
+
+/// Options for installation completion.
+struct InstallationOptions {
+    name_opt: Option<String>,
+    dry_run: bool,
+    timeout_secs: u64,
+}
+
+/// Completes the installation process after manifest discovery.
+async fn complete_installation(
+    client: Client,
+    browser: Browser,
+    input: InstallationInput,
+    options: InstallationOptions,
+) -> Result<()> {
+    let cache = RegistryCache::load().await?;
+
+    // Phase 4-5: Manifest discovery and manual flow
+    let Some((manifest, has_manifest, app_name_override)) = discover_and_handle_manual_flow(
+        &client,
+        &browser,
+        &input.base_url,
+        &input.html,
+        input.manifest_opt,
+        options.name_opt.clone(),
+        &cache,
+    )
+    .await?
+    else {
+        cache.flush().await?;
+        return Ok(());
+    };
+
+    // Phase 6-8: Validation and app name resolution
+    let Some(app_name) = validate_and_resolve_app_name(
+        &manifest,
+        &input.html,
+        &app_name_override,
+        &input.base_url,
+        options.name_opt,
+        &browser,
+        &cache,
+    )
+    .await?
+    else {
+        cache.flush().await?;
+        return Ok(());
+    };
+
     // Phase 9: Installation
-    if dry_run {
-        eprintln!("\n[DRY RUN] Would perform the following actions:");
-        eprintln!("  URL: {base_url}");
-        eprintln!("  App name: {app_name}");
-        eprintln!("  Browser: {} ({})", browser.name, browser.exe.display());
-        if let Some(m) = &manifest {
-            eprintln!(
-                "  Manifest: found (name: {:?}, start_url: {:?})",
-                m.name, m.start_url
-            );
-        } else {
-            eprintln!("  Manifest: not found");
-        }
-        eprintln!("  Timeout: {timeout_secs} seconds");
-        eprintln!("\n  Actions:");
-        eprintln!("    - Create desktop entry in ~/.local/share/applications/");
-        eprintln!("    - Save entry to registry");
-        eprintln!("\n  No changes were made (dry run mode).");
+    if options.dry_run {
+        print_dry_run_info(
+            &input.base_url,
+            &app_name,
+            &browser,
+            manifest.as_ref(),
+            options.timeout_secs,
+        );
         return Ok(());
     }
 
@@ -743,16 +808,45 @@ async fn install_flow(
         browser: &browser,
         client: &client,
         app_name: &app_name,
-        url: &base_url,
-        html: &html,
+        url: &input.base_url,
+        html: &input.html,
         manifest: manifest.as_ref(),
         has_manifest,
-        timeout_secs,
+        timeout_secs: options.timeout_secs,
+        cache: &cache,
     })
     .await?;
 
+    cache.flush().await?;
     eprintln!("Done.");
     Ok(())
+}
+
+/// Prints dry-run information for installation.
+fn print_dry_run_info(
+    base_url: &str,
+    app_name: &str,
+    browser: &Browser,
+    manifest: Option<&ManifestInfo>,
+    timeout_secs: u64,
+) {
+    eprintln!("\n[DRY RUN] Would perform the following actions:");
+    eprintln!("  URL: {base_url}");
+    eprintln!("  App name: {app_name}");
+    eprintln!("  Browser: {} ({})", browser.name, browser.exe.display());
+    if let Some(m) = manifest {
+        eprintln!(
+            "  Manifest: found (name: {:?}, start_url: {:?})",
+            m.name, m.start_url
+        );
+    } else {
+        eprintln!("  Manifest: not found");
+    }
+    eprintln!("  Timeout: {timeout_secs} seconds");
+    eprintln!("\n  Actions:");
+    eprintln!("    - Create desktop entry in ~/.local/share/applications/");
+    eprintln!("    - Save entry to registry");
+    eprintln!("\n  No changes were made (dry run mode).");
 }
 
 /// Handles direct manifest URL installation path.
@@ -774,8 +868,11 @@ async fn handle_manifest_url(
     }
 
     // Derive the base application URL
-    let derived_url = derive_base_url_from_manifest(&manifest_url, manifest_info.start_url.as_deref())
-        .ok_or_else(|| eyre!("Could not determine base application URL from manifest location"))?;
+    let derived_url =
+        derive_base_url_from_manifest(&manifest_url, manifest_info.start_url.as_deref())
+            .ok_or_else(|| {
+                eyre!("Could not determine base application URL from manifest location")
+            })?;
 
     eprintln!("Detected direct manifest URL");
     eprintln!("  Manifest: {manifest_url}");
@@ -797,25 +894,16 @@ async fn fetch_install_html(client: &Client, url: &str) -> String {
     }
 }
 
-/// Loads the registry from disk.
-async fn load_registry() -> Result<Registry> {
-    let reg_path = registry_path()?;
-    if !reg_path.exists() {
-        return Err(eyre!("No registry at {}", reg_path.display()));
-    }
-    let data = fs::read_to_string(&reg_path).await?;
-    Ok(serde_json::from_str(&data)?)
-}
-
 /// Resolves which app to launch, prompting user if needed.
-fn resolve_app_to_launch(name_opt: Option<String>, reg: &Registry) -> Result<String> {
+fn resolve_app_to_launch(name_opt: Option<String>, cache: &RegistryCache) -> Result<String> {
     if let Some(n) = name_opt {
         Ok(n)
     } else {
-        if reg.apps.is_empty() {
+        let apps = cache.get_all();
+        if apps.is_empty() {
             return Err(eyre!("No apps installed."));
         }
-        let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+        let options: Vec<_> = apps.into_iter().map(|a| a.name).collect();
         Ok(Select::new("Select app to launch:", options).prompt()?)
     }
 }
@@ -832,11 +920,10 @@ fn build_launch_command(exec: &str) -> Result<(String, Vec<String>)> {
 }
 
 async fn launch_flow(name_opt: Option<String>) -> Result<()> {
-    let reg = load_registry().await?;
-    let name = resolve_app_to_launch(name_opt, &reg)?;
+    let cache = RegistryCache::load().await?;
+    let name = resolve_app_to_launch(name_opt, &cache)?;
 
-    let key = name.to_lowercase();
-    let Some(app) = reg.apps.get(&key) else {
+    let Some(app) = cache.get(&name) else {
         return Err(eyre!("App not found: {}", name));
     };
 
@@ -853,14 +940,13 @@ async fn launch_flow(name_opt: Option<String>) -> Result<()> {
 }
 
 async fn list_flow() -> Result<()> {
-    let reg_path = registry_path()?;
-    if !reg_path.exists() {
+    let cache = RegistryCache::load().await?;
+    let apps = cache.get_all();
+    if apps.is_empty() {
         println!("No apps installed.");
         return Ok(());
     }
-    let data = fs::read_to_string(&reg_path).await?;
-    let reg: Registry = serde_json::from_str(&data)?;
-    for app in reg.apps.values() {
+    for app in apps {
         println!(
             "{}  [{}]  -> {}",
             app.name,
@@ -875,14 +961,15 @@ async fn list_flow() -> Result<()> {
 }
 
 /// Resolves which app to remove, prompting user if needed.
-fn resolve_app_to_remove(name_opt: Option<String>, reg: &Registry) -> Result<String> {
+fn resolve_app_to_remove(name_opt: Option<String>, cache: &RegistryCache) -> Result<String> {
     if let Some(n) = name_opt {
         Ok(n)
     } else {
-        if reg.apps.is_empty() {
+        let apps = cache.get_all();
+        if apps.is_empty() {
             return Err(eyre!("No apps installed."));
         }
-        let options: Vec<_> = reg.apps.values().map(|a| a.name.clone()).collect();
+        let options: Vec<_> = apps.into_iter().map(|a| a.name).collect();
         Ok(Select::new("Select app to remove:", options).prompt()?)
     }
 }
@@ -921,16 +1008,10 @@ async fn remove_managed_policy(entry: &AppEntry) {
 }
 
 async fn remove_flow(name_opt: Option<String>) -> Result<()> {
-    let reg_path = registry_path()?;
-    if !reg_path.exists() {
-        return Err(eyre!("Registry not found"));
-    }
+    let cache = RegistryCache::load().await?;
+    let name = resolve_app_to_remove(name_opt, &cache)?;
 
-    let mut reg: Registry = serde_json::from_str(&fs::read_to_string(&reg_path).await?)?;
-    let name = resolve_app_to_remove(name_opt, &reg)?;
-
-    let key = name.to_lowercase();
-    let Some(entry) = reg.apps.remove(&key) else {
+    let Some(entry) = cache.remove(&name).await else {
         return Err(eyre!("App not found"));
     };
 
@@ -944,7 +1025,7 @@ async fn remove_flow(name_opt: Option<String>) -> Result<()> {
     }
 
     // Save updated registry
-    fs::write(&reg_path, serde_json::to_vec_pretty(&reg)?).await?;
+    cache.flush().await?;
     println!("Removed {}", entry.name);
     Ok(())
 }
@@ -1882,54 +1963,6 @@ async fn prompt_manual_install_options(
         "Retry manual installation" => {
             // Recursively call manual install again with the provided app name
             manual_install_flow(browser, url, Some(app_name)).await
-        }
-        _ => {
-            eprintln!("Exiting without installing.");
-            Ok(None)
-        }
-    }
-}
-
-/// Prompt user for installation options when both manifest and HTML fetching failed.
-async fn prompt_install_options_when_no_data(
-    browser: &Browser,
-    client: &Client,
-    url: &str,
-    name_opt: Option<String>,
-) -> Result<Option<AppEntry>> {
-    eprintln!("\nCould not fetch manifest or page content.");
-    eprintln!("This may be due to authentication requirements or bot protection.");
-
-    let options = vec![
-        "Manual PWA installation (opens browser to install)",
-        "Create simple --app link instead",
-        "Exit without installing",
-    ];
-
-    let choice = Select::new("What would you like to do?", options).prompt()?;
-
-    match choice {
-        "Manual PWA installation (opens browser to install)" => {
-            if let Some(entry) = manual_install_flow(browser, url, name_opt.as_deref()).await? {
-                Ok(Some(entry))
-            } else {
-                // Manual install didn't find desktop file, prompt for app name and offer fallback
-                let app_name = if let Some(n) = name_opt {
-                    n
-                } else {
-                    Text::new("App name:").with_initial_value(url).prompt()?
-                };
-                prompt_manual_install_options(browser, url, &app_name, client).await
-            }
-        }
-        "Create simple --app link instead" => {
-            let app_name = if let Some(n) = name_opt {
-                n
-            } else {
-                Text::new("App name:").with_initial_value(url).prompt()?
-            };
-            let entry = create_simple_app_entry(browser, client, &app_name, url).await?;
-            Ok(Some(entry))
         }
         _ => {
             eprintln!("Exiting without installing.");

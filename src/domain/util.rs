@@ -16,10 +16,9 @@ pub fn normalize_url(input: &str) -> String {
 
 /// Checks if a URL is likely pointing directly to a web app manifest.
 pub fn is_likely_manifest_url(url: &str) -> bool {
-    std::path::Path::new(url)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("webmanifest"))
-        || url.contains("manifest.json")
+    std::path::Path::new(url).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("webmanifest")
+    }) || url.contains("manifest.json")
         || url.contains("/manifest")
 }
 
