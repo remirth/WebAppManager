@@ -140,6 +140,7 @@ fn parse_desktop_fields(txt: &str) -> (Option<String>, Option<String>) {
 fn check_name_field(txt: &str, app_name: &str, url: &str) -> (bool, bool) {
     let mut name_ok = false;
     let mut name_contains_url = false;
+    let url_lower = url.to_lowercase();
 
     for line in txt.lines() {
         let name = if let Some(rest) = line.strip_prefix("Name=") {
@@ -156,7 +157,9 @@ fn check_name_field(txt: &str, app_name: &str, url: &str) -> (bool, bool) {
             name_ok = true;
         }
         // Chrome puts the URL in Name field for managed PWAs
-        if name.to_lowercase().contains(&url.to_lowercase()) {
+        // Check both directions: name might be full URL or just domain+path
+        let name_lower = name.to_lowercase();
+        if name_lower.contains(&url_lower) || url_lower.contains(&name_lower) {
             name_contains_url = true;
         }
     }
