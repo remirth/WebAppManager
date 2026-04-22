@@ -4,6 +4,7 @@ use eyre::{Result, WrapErr, eyre};
 use inquire::{Confirm, Select, Text};
 use reqwest::Client;
 use scraper::{Html, Selector};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
@@ -259,6 +260,13 @@ async fn resolve_app_name(
     url: &str,
     name_opt: Option<String>,
 ) -> Result<String> {
+    // If name is provided via CLI, use it directly
+    if let Some(name) = name_opt {
+        debug!("Using provided app name: {}", name);
+        return Ok(name);
+    }
+
+    // Calculate the suggested name
     let suggested = if let Some(name) = app_name_override {
         name.to_string()
     } else if let Some(m) = manifest {
@@ -276,15 +284,21 @@ async fn resolve_app_name(
             .unwrap_or_else(|| url.to_string())
     };
 
-    let app_name = match require_input(name_opt, "App name")? {
-        Some(n) => n,
-        None => Text::new("App name:")
-            .with_initial_value(&suggested)
-            .prompt()?,
-    };
+    // Check if we can prompt (have TTY and not in non-interactive mode)
+    let can_prompt = !is_non_interactive() && std::io::stdin().is_terminal();
 
-    debug!("Resolved app name: {}", app_name);
-    Ok(app_name)
+    if can_prompt {
+        // Interactive mode - prompt for confirmation/editing
+        let app_name = Text::new("App name:")
+            .with_initial_value(&suggested)
+            .prompt()?;
+        debug!("Resolved app name: {}", app_name);
+        Ok(app_name)
+    } else {
+        // Non-interactive mode or no TTY - use suggested name directly
+        debug!("Auto-using suggested app name: {}", suggested);
+        Ok(suggested)
+    }
 }
 
 /// Checks for existing installation and offers to reuse.
@@ -301,10 +315,19 @@ async fn check_existing_installation(
             existing.display()
         );
 
-        if !Confirm::new("Reinstall it anyway?")
-            .with_default(false)
-            .prompt()?
-        {
+        // Check if we can prompt (interactive mode with TTY)
+        let can_prompt = !is_non_interactive() && std::io::stdin().is_terminal();
+        let should_reinstall = if can_prompt {
+            Confirm::new("Reinstall it anyway?")
+                .with_default(false)
+                .prompt()?
+        } else {
+            // Non-interactive or no TTY: default to reinstalling since user explicitly ran install
+            eprintln!("Non-interactive mode: proceeding with reinstall");
+            true
+        };
+
+        if !should_reinstall {
             let exec = extract_exec_from_desktop(&existing).await?;
             let kind = infer_kind_from_exec(&exec);
             let entry = AppEntry {
@@ -350,6 +373,15 @@ fn confirm_policy_duplicates(dups: &[(PathBuf, usize)]) -> Result<bool> {
             if *count == 1 { "" } else { "es" }
         );
     }
+
+    // Check if we can prompt (interactive mode with TTY)
+    let can_prompt = !is_non_interactive() && std::io::stdin().is_terminal();
+    if !can_prompt {
+        // Non-interactive or no TTY: proceed automatically
+        eprintln!("Non-interactive mode: proceeding with reinstall automatically");
+        return Ok(true);
+    }
+
     Ok(Confirm::new("Proceed with reinstall via managed policy?")
         .with_default(true)
         .prompt()?)
@@ -443,35 +475,49 @@ async fn handle_managed_elevation(
     );
     debug!("Policy dir not writable: {}", dir.display());
 
-    let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
-        .with_default(true)
+    // Check if we can prompt (interactive mode with TTY)
+    let can_prompt = !is_non_interactive() && std::io::stdin().is_terminal();
+    if can_prompt {
+        let consent = Confirm::new("Elevate privileges now to proceed with managed install?")
+            .with_default(true)
+            .prompt()?;
+
+        if consent {
+            reexec_as_root(url, app_name, timeout_secs).await?;
+            return Ok(());
+        }
+
+        // Offer fallback
+        let choice = Select::new(
+            "Managed install not possible without root. What would you like to do?",
+            vec![
+                "Install per-user app window instead (recommended)",
+                "Exit without installing",
+            ],
+        )
         .prompt()?;
 
-    if consent {
-        reexec_as_root(url, app_name, timeout_secs).await?;
-        return Ok(());
-    }
-
-    // Offer fallback
-    let choice = Select::new(
-        "Managed install not possible without root. What would you like to do?",
-        vec![
-            "Install per-user app window instead (recommended)",
-            "Exit without installing",
-        ],
-    )
-    .prompt()?;
-
-    if choice.starts_with("Install per-user") {
-        eprintln!("Falling back to per-user --app desktop entry (no root required).");
+        if choice.starts_with("Install per-user") {
+            eprintln!("Falling back to per-user --app desktop entry (no root required).");
+            debug!("Creating per-user desktop entry");
+            let entry =
+                create_user_desktop_app_with_cached_html(browser, client, app_name, url, html)
+                    .await?;
+            cache.save_entry(entry).await;
+        } else {
+            return Err(eyre!(
+                "Managed install requested but root access not granted; user chose to exit."
+            ));
+        }
+    } else {
+        // Non-interactive or no TTY: automatically fall back to per-user install
+        eprintln!(
+            "Non-interactive mode: falling back to per-user --app desktop entry (no root required)."
+        );
         debug!("Creating per-user desktop entry");
         let entry =
             create_user_desktop_app_with_cached_html(browser, client, app_name, url, html).await?;
         cache.save_entry(entry).await;
-    } else {
-        return Err(eyre!(
-            "Managed install requested but root access not granted; user chose to exit."
-        ));
     }
 
     Ok(())
@@ -689,9 +735,9 @@ async fn discover_and_handle_manual_flow(
 /// Validates installation preconditions and returns app name if valid.
 /// Returns Ok(None) if the installation should be aborted.
 async fn validate_and_resolve_app_name(
-    manifest: &Option<ManifestInfo>,
+    manifest: Option<&ManifestInfo>,
     html: &str,
-    app_name_override: &Option<String>,
+    app_name_override: Option<&String>,
     base_url: &str,
     name_opt: Option<String>,
     browser: &Browser,
@@ -707,8 +753,8 @@ async fn validate_and_resolve_app_name(
     }
 
     let app_name = resolve_app_name(
-        manifest.as_ref(),
-        app_name_override.as_deref(),
+        manifest,
+        app_name_override.map(String::as_str),
         html,
         base_url,
         name_opt,
@@ -778,9 +824,9 @@ async fn complete_installation(
 
     // Phase 6-8: Validation and app name resolution
     let Some(app_name) = validate_and_resolve_app_name(
-        &manifest,
+        manifest.as_ref(),
         &input.html,
-        &app_name_override,
+        app_name_override.as_ref(),
         &input.base_url,
         options.name_opt,
         &browser,
