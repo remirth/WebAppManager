@@ -68,9 +68,7 @@ struct QualityReport {
 }
 
 fn main() {
-    let should_run = env::var("WAO_QUALITY_GATE")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
+    let should_run = env::var("WAO_QUALITY_GATE").is_ok_and(|v| v == "1" || v == "true");
 
     if !should_run {
         println!("cargo:warning=Skipping quality gate (set WAO_QUALITY_GATE=1 to enable)");
@@ -631,7 +629,7 @@ fn cleanup_old_reports(output_dir: &Path, keep_last: usize) {
     }
 
     // Sort by modification time (newest first)
-    report_files.sort_by(|a, b| b.1.cmp(&a.1));
+    report_files.sort_by_key(|b| std::cmp::Reverse(b.1));
 
     // Remove old files beyond keep_last
     if report_files.len() > keep_last {

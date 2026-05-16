@@ -429,13 +429,15 @@ async fn perform_managed_install(
 
     check_and_handle_duplicates(browser, install_url).await?;
 
-    let child = managed_install(
-        browser,
-        app_name,
-        install_url,
-        manifest.and_then(|m| m.app_id.as_deref()),
-    )
-    .await?;
+    let app_id = manifest.and_then(|m| m.app_id.as_deref());
+    write_managed_policy(browser, install_url, app_id).await?;
+
+    let browser_child = if is_browser_running(browser) {
+        eprintln!("Browser is already running; policy will be picked up automatically.");
+        None
+    } else {
+        Some(spawn_managed_browser(browser)?)
+    };
 
     let managed_name = resolve_managed_name(app_name, manifest);
 
@@ -446,7 +448,7 @@ async fn perform_managed_install(
         kind: AppKind::ManagedPwa,
         user_desktop: None,
         timeout: Duration::from_secs(timeout_secs),
-        browser_child: Some(child),
+        browser_child,
         expected_app_id: manifest.and_then(|m| m.app_id.as_deref()),
     })
     .await?;
@@ -1454,12 +1456,7 @@ async fn can_write_policy(browser: &Browser) -> bool {
     }
 }
 
-async fn managed_install(
-    browser: &Browser,
-    _app_name: &str,
-    url: &str,
-    app_id: Option<&str>,
-) -> Result<Child> {
+async fn write_managed_policy(browser: &Browser, url: &str, app_id: Option<&str>) -> Result<()> {
     let dir = browser
         .policy_dir
         .as_ref()
@@ -1480,21 +1477,42 @@ async fn managed_install(
     eprintln!("Updated policy: {}", policy_file.display());
     debug!("Policy JSON: {}", merged);
 
-    // Start browser to apply policy and trigger install
+    Ok(())
+}
+
+/// Spawns a headless browser to trigger policy application.
+fn spawn_managed_browser(browser: &Browser) -> Result<Child> {
     debug!(
         "Spawning browser to apply policy: {}",
         browser.exe.display()
     );
-    let child = Command::new(&browser.exe)
+    Command::new(&browser.exe)
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .wrap_err("spawn browser to apply policy")?;
+        .wrap_err("spawn browser to apply policy")
+}
 
-    Ok(child)
+/// Checks whether a browser instance is already running by scanning /proc.
+fn is_browser_running(browser: &Browser) -> bool {
+    let Some(exe_name) = browser.exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let comm_path = entry.path().join("comm");
+            if let Ok(comm) = std::fs::read_to_string(&comm_path)
+                && comm.trim() == exe_name
+            {
+                debug!("Browser already running: {}", exe_name);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Polls for desktop files until timeout or match found.
@@ -1840,7 +1858,7 @@ async fn manual_install_flow(
 
     // Poll for new desktop files concurrently
     let poll_handle = tokio::spawn(async move {
-        let max_duration = Duration::from_secs(15 * 60); // 15 minutes max
+        let max_duration = Duration::from_mins(15); // 15 minutes max
         let poll_interval = Duration::from_millis(300);
         let start = Instant::now();
 
