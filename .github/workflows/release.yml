@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Run pedantic Clippy
+        run: cargo clippy --all-features -- -W clippy::pedantic -D warnings
+
+      - name: Run quality gate
+        run: WAMAN_QUALITY_GATE=1 cargo build
+
+  publish-crates-io:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish to crates.io
+        run: cargo publish --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"
+
+  publish-aur:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version from tag
+        id: version
+        run: |
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
+      - name: Update PKGBUILD version
+        run: |
+          sed -i "s/^pkgver=.*/pkgver=${{ steps.version.outputs.version }}/" PKGBUILD
+          sed -i 's/^pkgrel=.*/pkgrel=1/' PKGBUILD
+
+      - name: Setup AUR SSH
+        uses: shimataro/ssh-key-action@v2
+        with:
+          key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          known_hosts: aur.archlinux.org ssh-rsa AAAAB3NzaC1yc2EAAAABIwAAAQEAtaSqX4+4FRGxwaNgt5VqyYRnN4bZM4m+8ak+2Wje50W2mB3bWrO2JmHjpxfPeI5OSBwktoP+8v7ExAplPct2r4Q8BXZvINz1+PyFfCtlZClHzSVKlp8uc0TQGWqWpNxYgPLGeJ1GZJ6YLxuVHOUiADTSy0SivH1NKnOoLsTVa31qifCxBA8sDehWv2WhCXACb6ZzG0gFP6J/3j2NqsXBuqUwR16LbCCuUXfQFFWvFYNiU5RYLVf5eyo0/uskIfD+dA6ajDFB1GzmzxGzlbbBV6X9HkmvV/v/6tFFi37Xhso8U6C+HR1/zd2UXXSz9uWWMhZZxNX6SJNXsUUvnKf8mQ==
+          config: |
+            Host aur.archlinux.org
+              User aur
+              IdentityFile ~/.ssh/id_aur
+
+      - name: Clone AUR repo and update
+        run: |
+          git clone ssh://aur@aur.archlinux.org/waman.git aur-repo
+          cp PKGBUILD aur-repo/
+          cd aur-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD
+          git commit -m "Update to v${{ steps.version.outputs.version }}" || true
+          git push
