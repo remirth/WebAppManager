@@ -74,7 +74,7 @@ impl RegistryStorage {
     /// Gets the default registry file path.
     fn default_path() -> Result<PathBuf> {
         use directories::ProjectDirs;
-        let proj = ProjectDirs::from("dev", "WebAppOpener", "WebAppOpener")
+        let proj = ProjectDirs::from("dev", "Waman", "Waman")
             .ok_or_else(|| eyre!("Could not resolve config dir"))?;
         Ok(proj.config_dir().join("registry.json"))
     }
@@ -227,7 +227,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("wao-test-cache-{timestamp}.json"))
+        std::env::temp_dir().join(format!("waman-test-cache-{timestamp}.json"))
     }
 
     fn create_test_entry(name: &str) -> AppEntry {

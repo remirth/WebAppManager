@@ -1,4 +1,4 @@
-//! HTTP client operations for the `web_app_opener` application.
+//! HTTP client operations for the `waman` application.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -146,7 +146,7 @@ pub async fn download_icon_png(client: &Client, icon_url: &str) -> Result<std::p
     }
 
     let base = BaseDirs::new().ok_or_else(|| eyre::eyre!("No base dirs"))?;
-    let icons_dir = base.data_dir().join("wao/icons");
+    let icons_dir = base.data_dir().join("waman/icons");
     fs::create_dir_all(&icons_dir).await?;
 
     // Generate filename from URL

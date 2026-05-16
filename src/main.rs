@@ -29,7 +29,7 @@ use infra::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "WebAppOpener")]
+#[command(name = "waman")]
 #[command(about = "Install and launch web apps (PWAs) on Linux")]
 #[command(version)]
 #[allow(clippy::struct_excessive_bools)]
@@ -71,7 +71,7 @@ enum Commands {
 fn init_tracing(cli: &Cli) {
     use tracing_subscriber::{EnvFilter, fmt};
 
-    let env_dev = std::env::var("WAO_DEV")
+    let env_dev = std::env::var("WAMAN_DEV")
         .ok()
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let dev_build = cfg!(debug_assertions);
@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
     if let Some(cmd) = cli.command {
         dispatch_command(cmd).await
     } else {
-        eprintln!("Usage: wao <COMMAND>");
+        eprintln!("Usage: waman <COMMAND>");
         eprintln!("\nCommands:");
         eprintln!("  install  Install a web app");
         eprintln!("  launch   Launch an installed web app");
@@ -1439,7 +1439,7 @@ async fn can_write_policy(browser: &Browser) -> bool {
             return false;
         }
         // Try to write a temp file to verify actual write permission
-        let test_path = dir.join(".wao-permcheck.tmp");
+        let test_path = dir.join(".waman-permcheck.tmp");
         match fs::write(&test_path, b"{}").await {
             Ok(()) => {
                 let _ = fs::remove_file(&test_path).await;
@@ -1462,7 +1462,7 @@ async fn write_managed_policy(browser: &Browser, url: &str, app_id: Option<&str>
         .as_ref()
         .ok_or_else(|| eyre!("No policy dir"))?;
     fs::create_dir_all(dir).await.wrap_err("mkdir policy dir")?;
-    let policy_file = dir.join("webappopener.json");
+    let policy_file = dir.join("waman.json");
 
     // Merge into existing policy file instead of overwriting
     let existing_text = if policy_file.exists() {
@@ -2271,7 +2271,7 @@ Categories=Network;
 
     let desktop_dir = base.data_dir().join("applications");
     fs::create_dir_all(&desktop_dir).await?;
-    let desktop_file = desktop_dir.join(format!("wao-{sanitized}.desktop"));
+    let desktop_file = desktop_dir.join(format!("waman-{sanitized}.desktop"));
     fs::write(&desktop_file, desktop_contents).await?;
     debug!("Wrote desktop file: {}", desktop_file.display());
 
@@ -2327,7 +2327,7 @@ Categories=Network;
 
     let desktop_dir = base.data_dir().join("applications");
     fs::create_dir_all(&desktop_dir).await?;
-    let desktop_file = desktop_dir.join(format!("wao-{sanitized}.desktop"));
+    let desktop_file = desktop_dir.join(format!("waman-{sanitized}.desktop"));
     fs::write(&desktop_file, desktop_contents).await?;
     debug!("Wrote desktop file: {}", desktop_file.display());
 
@@ -2374,7 +2374,7 @@ async fn try_fetch_site_icon_from_html(
         .await
         .wrap_err("icon body")?;
     let base = BaseDirs::new().ok_or_else(|| eyre!("No base dirs"))?;
-    let icons_dir = base.data_dir().join("webappopener").join("icons");
+    let icons_dir = base.data_dir().join("waman").join("icons");
     fs::create_dir_all(&icons_dir).await?;
     let name = icon_url
         .path_segments()
@@ -2604,7 +2604,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base_tmp = std::env::temp_dir().join(format!("wao-test-{}", timestamp));
+        let base_tmp = std::env::temp_dir().join(format!("waman-test-{}", timestamp));
         let apps_dir = base_tmp.join("applications");
         fs::create_dir_all(&apps_dir).await?;
 
@@ -2766,7 +2766,7 @@ Exec=/usr/bin/chromium --app-id=test --action=2
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("wao-patch-test-{}", timestamp));
+        let temp_dir = std::env::temp_dir().join(format!("waman-patch-test-{}", timestamp));
         fs::create_dir_all(&temp_dir).await?;
         let desktop_path = temp_dir.join("test.desktop");
         fs::write(&desktop_path, txt).await?;

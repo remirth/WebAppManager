@@ -1,7 +1,7 @@
 //! Build script with quality gate checks.
 //!
 //! Runs rust-code-analysis-cli to check code quality metrics and generates
-//! reports in target/metrics/. Set `WAO_QUALITY_GATE=1` to enable.
+//! reports in target/metrics/. Set `WAMAN_QUALITY_GATE=1` to enable.
 
 use std::env;
 use std::fmt::Write as _;
@@ -68,10 +68,10 @@ struct QualityReport {
 }
 
 fn main() {
-    let should_run = env::var("WAO_QUALITY_GATE").is_ok_and(|v| v == "1" || v == "true");
+    let should_run = env::var("WAMAN_QUALITY_GATE").is_ok_and(|v| v == "1" || v == "true");
 
     if !should_run {
-        println!("cargo:warning=Skipping quality gate (set WAO_QUALITY_GATE=1 to enable)");
+        println!("cargo:warning=Skipping quality gate (set WAMAN_QUALITY_GATE=1 to enable)");
         return;
     }
 
@@ -125,7 +125,7 @@ fn main() {
                     metrics_dir.join("report.md").display()
                 );
                 panic!(
-                    "Quality gate failed: {} violation(s). Fix issues or set WAO_QUALITY_GATE=0 to bypass.",
+                    "Quality gate failed: {} violation(s). Fix issues or set WAMAN_QUALITY_GATE=0 to bypass.",
                     report.total_violations
                 );
             }
@@ -354,7 +354,7 @@ fn generate_markdown_report(report: &QualityReport, output_dir: &Path) {
     let mut md = String::new();
 
     // Header
-    md.push_str("# WebAppOpener Quality Gate Report\n\n");
+    md.push_str("# Waman Quality Gate Report\n\n");
     let _ = write!(md, "**Generated:** {}\n\n", report.timestamp);
 
     // Status

@@ -1,4 +1,4 @@
-# WebAppOpener
+# Waman
 
 A command-line tool for installing and launching web applications (PWAs) on Linux using Chromium-based browsers.
 
@@ -18,7 +18,7 @@ A command-line tool for installing and launching web applications (PWAs) on Linu
 cargo build --release
 ```
 
-The binary will be available at `target/release/web_app_opener`.
+The binary will be available at `target/release/waman`.
 
 ## Usage
 
@@ -26,45 +26,45 @@ The binary will be available at `target/release/web_app_opener`.
 
 ```bash
 # Install from URL
-wao install https://example.com
+waman install https://example.com
 
 # Install with custom name
-wao install https://example.com --name "My App"
+waman install https://example.com --name "My App"
 
 # Install with timeout (for slow connections)
-wao install https://example.com --timeout 60
+waman install https://example.com --timeout 60
 
 # Dry run - show what would be installed without making changes
-wao install https://example.com --dry-run
+waman install https://example.com --dry-run
 
 # Non-interactive mode - requires all inputs via arguments
-wao install https://example.com --name "My App" --non-interactive
+waman install https://example.com --name "My App" --non-interactive
 ```
 
 ### Launch an installed app
 
 ```bash
 # Launch by name
-wao launch "My App"
+waman launch "My App"
 
 # Interactive selection
-wao launch
+waman launch
 ```
 
 ### List installed apps
 
 ```bash
-wao list
+waman list
 ```
 
 ### Remove an app
 
 ```bash
 # Remove by name
-wao remove "My App"
+waman remove "My App"
 
 # Interactive selection
-wao remove
+waman remove
 ```
 
 ## Architecture
@@ -113,7 +113,7 @@ This project enforces code quality through an automated quality gate:
 
 ```bash
 # Run quality gate (must pass before merging)
-WAO_QUALITY_GATE=1 cargo build
+WAMAN_QUALITY_GATE=1 cargo build
 ```
 
 **Thresholds:**
@@ -127,8 +127,8 @@ Quality reports are generated in `target/debug/metrics/` with timestamped report
 
 ### Environment Variables
 
-- `WAO_VERBOSE=1` - Enable verbose (debug) output
-- `WAO_DEV=1` - Enable development mode
+- `WAMAN_VERBOSE=1` - Enable verbose (debug) output
+- `WAMAN_DEV=1` - Enable development mode
 - `RUST_LOG=debug` - Set tracing log level
 
 ### Tracing
@@ -137,10 +137,10 @@ This project uses the `tracing` crate for structured logging:
 
 ```bash
 # Enable debug logging
-RUST_LOG=debug wao install https://example.com
+RUST_LOG=debug waman install https://example.com
 
 # Enable trace logging (very verbose)
-RUST_LOG=trace wao install https://example.com
+RUST_LOG=trace waman install https://example.com
 ```
 
 ## Development
@@ -165,7 +165,7 @@ cargo fmt -- --check
 cargo clippy --all-features -- -D warnings
 
 # Run quality gate
-WAO_QUALITY_GATE=1 cargo build
+WAMAN_QUALITY_GATE=1 cargo build
 ```
 
 ## Supported Browsers
@@ -190,6 +190,6 @@ MIT
 ## Contributing
 
 1. Ensure all tests pass: `cargo test`
-2. Ensure quality gate passes: `WAO_QUALITY_GATE=1 cargo build`
+2. Ensure quality gate passes: `WAMAN_QUALITY_GATE=1 cargo build`
 3. Ensure no clippy warnings: `cargo clippy --all-features -- -D warnings`
 4. Make atomic commits with clear messages

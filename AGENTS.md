@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guide for agentic coding agents working on the web_app_opener Rust project.
+Guide for agentic coding agents working on the waman Rust project.
 
 ## Build Commands
 
@@ -215,7 +215,7 @@ When working on changes, follow this branch-based workflow:
    cargo test
    
    # Run quality gate (MUST PASS before merging)
-   WAO_QUALITY_GATE=1 cargo build
+   WAMAN_QUALITY_GATE=1 cargo build
    ```
    - All Clippy warnings must be resolved
    - Pedantic Clippy must pass with zero warnings
@@ -244,9 +244,9 @@ This approach:
 
 ## Environment Variables
 
-- `WAO_VERBOSE`: Enable verbose output (1/true/yes)
-- `WAO_DEV`: Enable dev mode (1/true/yes)
-- `WAO_QUALITY_GATE`: Enable quality gate checks during build (1/true). When enabled, the build will fail if code complexity thresholds are exceeded. See quality gate section above.
+- `WAMAN_VERBOSE`: Enable verbose output (1/true/yes)
+- `WAMAN_DEV`: Enable dev mode (1/true/yes)
+- `WAMAN_QUALITY_GATE`: Enable quality gate checks during build (1/true). When enabled, the build will fail if code complexity thresholds are exceeded. See quality gate section above.
 - `XDG_DATA_HOME`: User data directory
 - `XDG_DATA_DIRS`: System data directories
 - `LC_ALL` / `LANG`: Language settings for HTTP requests

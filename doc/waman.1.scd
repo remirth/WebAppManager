@@ -1,24 +1,24 @@
-wao(1)
+waman(1)
 
 # NAME
 
-wao - Install and launch web apps (PWAs) on Linux
+waman - Install and launch web apps (PWAs) on Linux
 
 # SYNOPSIS
 
-*wao* [OPTIONS] <COMMAND>
+*waman* [OPTIONS] <COMMAND>
 
-*wao install* [URL] [--name NAME] [--timeout SECONDS] [--dry-run]
+*waman install* [URL] [--name NAME] [--timeout SECONDS] [--dry-run]
 
-*wao launch* [NAME]
+*waman launch* [NAME]
 
-*wao list*
+*waman list*
 
-*wao remove* [NAME]
+*waman remove* [NAME]
 
 # DESCRIPTION
 
-*wao* (WebAppOpener) is a command-line tool for installing and launching Progressive Web Apps (PWAs) on Linux using Chromium-based browsers.
+*waman* (Waman) is a command-line tool for installing and launching Progressive Web Apps (PWAs) on Linux using Chromium-based browsers.
 
 It automates the process of:
 - Detecting web app manifests
@@ -73,32 +73,32 @@ It automates the process of:
 # EXAMPLES
 
 Install a web app:
-	*wao install https://example.com*
+	*waman install https://example.com*
 
 Install with custom name:
-	*wao install https://example.com --name "My App"*
+	*waman install https://example.com --name "My App"*
 
 Dry run (show what would be installed):
-	*wao install https://example.com --dry-run*
+	*waman install https://example.com --dry-run*
 
 Non-interactive install:
-	*wao install https://example.com --name "My App" --non-interactive*
+	*waman install https://example.com --name "My App" --non-interactive*
 
 Launch an app:
-	*wao launch "My App"*
+	*waman launch "My App"*
 
 List installed apps:
-	*wao list*
+	*waman list*
 
 Remove an app:
-	*wao remove "My App"*
+	*waman remove "My App"*
 
 # ENVIRONMENT
 
-*WAO_VERBOSE*
+*WAMAN_VERBOSE*
 	Set to "1", "true", or "yes" to enable verbose output
 
-*WAO_DEV*
+*WAMAN_DEV*
 	Set to "1", "true", or "yes" to enable development mode
 
 *RUST_LOG*
@@ -106,7 +106,7 @@ Remove an app:
 
 # FILES
 
-*$HOME/.config/WebAppOpener/registry.json*
+*$HOME/.config/Waman/registry.json*
 	App registry file
 
 *$HOME/.local/share/applications/*
@@ -129,9 +129,9 @@ Flatpak and Snap browser installations are not currently supported.
 
 # SEE ALSO
 
-*webappopener*(1) - Alias for *wao*(1)
+*waman*(1) - Alias for *waman*(1)
 
-Project repository: https://github.com/remirth/WebAppOpener
+Project repository: https://github.com/remirth/Waman
 
 # AUTHORS
 

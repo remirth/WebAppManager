@@ -1,6 +1,6 @@
-# WebAppOpener Roadmap
+# Waman Roadmap
 
-This document outlines planned features and improvements for WebAppOpener.
+This document outlines planned features and improvements for Waman.
 
 ## Short Term
 

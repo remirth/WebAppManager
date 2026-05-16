@@ -1,5 +1,5 @@
 #!/bin/bash
-# Generate shell completions for wao
+# Generate shell completions for waman
 # Usage: ./scripts/generate-completions.sh [output_directory]
 
 set -e
@@ -18,8 +18,8 @@ echo "Generating shell completions..."
 cargo run --release --quiet -- --help > /dev/null 2>&1 || true
 
 # For now, create placeholder completions that reference the help output
-cat > "$OUT_DIR/wao.bash" << 'EOF'
-_wao() {
+cat > "$OUT_DIR/waman.bash" << 'EOF'
+_waman() {
     local cur prev opts
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -42,14 +42,14 @@ _wao() {
     esac
 }
 
-complete -F _wao wao
+complete -F _waman waman
 EOF
 
 # Generate zsh
-cat > "$OUT_DIR/_wao" << 'EOF'
-#compdef wao
+cat > "$OUT_DIR/_waman" << 'EOF'
+#compdef waman
 
-_wao() {
+_waman() {
     local curcontext="$curcontext" state line
     typeset -A opt_args
 
@@ -78,25 +78,25 @@ _wao() {
     esac
 }
 
-_wao "$@"
+_waman "$@"
 EOF
 
 # Generate fish
-cat > "$OUT_DIR/wao.fish" << 'EOF'
-complete -c wao -s v -l verbose -d "Enable verbose output"
-complete -c wao -l trace-fetch -d "Trace HTTP fetches"
-complete -c wao -l non-interactive -d "Non-interactive mode"
-complete -c wao -s V -l version -d "Print version"
-complete -c wao -s h -l help -d "Print help"
+cat > "$OUT_DIR/waman.fish" << 'EOF'
+complete -c waman -s v -l verbose -d "Enable verbose output"
+complete -c waman -l trace-fetch -d "Trace HTTP fetches"
+complete -c waman -l non-interactive -d "Non-interactive mode"
+complete -c waman -s V -l version -d "Print version"
+complete -c waman -s h -l help -d "Print help"
 
-complete -c wao -n "__fish_use_subcommand" -a "install" -d "Install a web app"
-complete -c wao -n "__fish_use_subcommand" -a "launch" -d "Launch a web app"
-complete -c wao -n "__fish_use_subcommand" -a "list" -d "List installed apps"
-complete -c wao -n "__fish_use_subcommand" -a "remove" -d "Remove a web app"
+complete -c waman -n "__fish_use_subcommand" -a "install" -d "Install a web app"
+complete -c waman -n "__fish_use_subcommand" -a "launch" -d "Launch a web app"
+complete -c waman -n "__fish_use_subcommand" -a "list" -d "List installed apps"
+complete -c waman -n "__fish_use_subcommand" -a "remove" -d "Remove a web app"
 
-complete -c wao -n "__fish_seen_subcommand_from install" -l name -d "App name"
-complete -c wao -n "__fish_seen_subcommand_from install" -l timeout -d "Timeout seconds"
-complete -c wao -n "__fish_seen_subcommand_from install" -l dry-run -d "Show what would be done"
+complete -c waman -n "__fish_seen_subcommand_from install" -l name -d "App name"
+complete -c waman -n "__fish_seen_subcommand_from install" -l timeout -d "Timeout seconds"
+complete -c waman -n "__fish_seen_subcommand_from install" -l dry-run -d "Show what would be done"
 EOF
 
 echo "Completions generated in $OUT_DIR/"

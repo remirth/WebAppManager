@@ -1,4 +1,4 @@
-//! Desktop file operations for the `web_app_opener` application.
+//! Desktop file operations for the `waman` application.
 
 use std::path::PathBuf;
 use tokio::fs;

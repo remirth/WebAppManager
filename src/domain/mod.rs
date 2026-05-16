@@ -1,4 +1,4 @@
-//! Domain types and data structures for the `web_app_opener` application.
+//! Domain types and data structures for the `waman` application.
 //!
 //! This module contains pure data structures with no side effects.
 //! All business logic operates on these types.
