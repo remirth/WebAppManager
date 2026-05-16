@@ -8,7 +8,7 @@ waman - Install and launch web apps (PWAs) on Linux
 
 *waman* [OPTIONS] <COMMAND>
 
-*waman install* [URL] [--name NAME] [--timeout SECONDS] [--dry-run]
+*waman install* [URL] [--name NAME] [--timeout SECONDS] [--dry-run] [--non-interactive]
 
 *waman launch* [NAME]
 
@@ -31,11 +31,9 @@ It automates the process of:
 *-v*, *--verbose*
 	Enable verbose output (overrides automatic dev-mode verbosity)
 
-*--trace-fetch*
-	Trace HTTP fetches (dump response body on errors)
-
 *--non-interactive*
-	Non-interactive mode (fail if user input required)
+	Run without prompting. Auto-accepts defaults and skips interactive confirmations.
+	Install flow auto-generates app names from manifest/page content when --name is not provided.
 
 *-V*, *--version*
 	Print version information
@@ -53,7 +51,7 @@ It automates the process of:
 		Specify the app name
 	
 	*--timeout* <SECONDS>
-		Set installation timeout (default: 45)
+		Set installation timeout in seconds (default: 45)
 	
 	*--dry-run*
 		Show what would be installed without making changes
@@ -78,6 +76,9 @@ Install a web app:
 Install with custom name:
 	*waman install https://example.com --name "My App"*
 
+Install with longer timeout:
+	*waman install https://example.com --timeout 120*
+
 Dry run (show what would be installed):
 	*waman install https://example.com --dry-run*
 
@@ -95,11 +96,8 @@ Remove an app:
 
 # ENVIRONMENT
 
-*WAMAN_VERBOSE*
-	Set to "1", "true", or "yes" to enable verbose output
-
 *WAMAN_DEV*
-	Set to "1", "true", or "yes" to enable development mode
+	Set to "1", "true", or "yes" to enable development mode (enables verbose output)
 
 *RUST_LOG*
 	Set tracing log level (e.g., "debug", "trace")
@@ -109,8 +107,8 @@ Remove an app:
 *$HOME/.config/Waman/registry.json*
 	App registry file
 
-*$HOME/.local/share/applications/*
-	User desktop entries
+*$HOME/.local/share/applications/waman-*.desktop*
+	User desktop entries for installed apps
 
 # SUPPORTED BROWSERS
 
@@ -128,8 +126,6 @@ Remove an app:
 Flatpak and Snap browser installations are not currently supported.
 
 # SEE ALSO
-
-*waman*(1) - Alias for *waman*(1)
 
 Project repository: https://github.com/remirth/Waman
 
