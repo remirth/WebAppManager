@@ -183,6 +183,10 @@ WAMAN_QUALITY_GATE=1 cargo build
 
 **Flatpak/Snap browsers are not yet supported.** Browsers installed via Flatpak or Snap run in sandboxed environments with different paths and execution models. Support for these installation methods is planned for a future release. For now, please use natively installed browsers (e.g., from your distribution's package manager or official .deb/.rpm packages).
 
+## AI Disclaimer
+
+This project was largely generated using [OpenCode Go](https://opencode.ai) with the Kimi K2 and DeepSeek models. All code has been reviewed and tested for correctness.
+
 ## License
 
 MIT
