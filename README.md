@@ -117,6 +117,7 @@ WAMAN_QUALITY_GATE=1 cargo build
 ```
 
 **Thresholds:**
+
 - Cyclomatic complexity: ≤15
 - Cognitive complexity: ≤20
 - Function arguments: ≤6

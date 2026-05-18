@@ -125,7 +125,8 @@ fn main() {
                     metrics_dir.join("report.md").display()
                 );
                 panic!(
-                    "Quality gate failed: {} violation(s). Fix issues or set WAMAN_QUALITY_GATE=0 to bypass.",
+                    "Quality gate failed: {} violation(s). \
+                     Fix issues or set WAMAN_QUALITY_GATE=0 to bypass.",
                     report.total_violations
                 );
             }

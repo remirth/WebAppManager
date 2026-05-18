@@ -354,17 +354,53 @@ mod tests {
     #[test]
     fn test_upsert_force_list_policy_adds_new() {
         let result = upsert_force_list_policy(None, "https://example.com", None).unwrap();
-        assert!(result.contains("https://example.com"));
-        assert!(result.contains("WebAppInstallForceList"));
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let arr = v["WebAppInstallForceList"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["url"], "https://example.com");
+        assert_eq!(arr[0]["default_launch_container"], "window");
+    }
+
+    #[test]
+    fn test_upsert_force_list_policy_adds_new_with_app_id() {
+        let result =
+            upsert_force_list_policy(None, "https://example.com", Some("myappid")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let arr = v["WebAppInstallForceList"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["url"], "https://example.com");
+        assert_eq!(arr[0]["app_id"], "myappid");
     }
 
     #[test]
     fn test_upsert_force_list_policy_dedups() {
         let existing = r#"{"WebAppInstallForceList": [{"url": "https://example.com", "default_launch_container": "window"}]}"#;
         let result = upsert_force_list_policy(Some(existing), "https://example.com", None).unwrap();
-        // Should not duplicate the entry
-        let count = result.matches("https://example.com").count();
-        assert_eq!(count, 1);
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let arr = v["WebAppInstallForceList"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["url"], "https://example.com");
+    }
+
+    #[test]
+    fn test_upsert_force_list_policy_merges_into_existing() {
+        let existing = r#"{"WebAppInstallForceList": [{"url": "https://a.example", "default_launch_container": "window"}]}"#;
+        let result = upsert_force_list_policy(Some(existing), "https://b.example", None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let arr = v["WebAppInstallForceList"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert!(arr.iter().any(|it| it["url"] == "https://a.example"));
+        assert!(arr.iter().any(|it| it["url"] == "https://b.example"));
+    }
+
+    #[test]
+    fn test_upsert_force_list_policy_updates_container_on_existing() {
+        let existing = r#"{"WebAppInstallForceList": [{"url": "https://example.com"}]}"#;
+        let result = upsert_force_list_policy(Some(existing), "https://example.com", None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let arr = v["WebAppInstallForceList"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["default_launch_container"], "window");
     }
 
     #[test]

@@ -19,7 +19,6 @@ eyre = "0.6"
 thiserror = "1.0"
 nix = { version = "0.28", features = ["user", "resource"] }
 color-eyre = "0.6.5"
-num_cpus = "1.16"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 indicatif = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
