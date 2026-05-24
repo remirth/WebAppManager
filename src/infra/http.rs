@@ -23,14 +23,15 @@ fn get_version_cache() -> &'static DashMap<PathBuf, String> {
 }
 
 /// Creates an HTTP client with the given user agent.
-pub fn http_client(ua: &str) -> Client {
+pub fn http_client(ua: &str) -> Result<Client> {
     let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_str(ua).expect("user-agent"));
+    let hv = HeaderValue::from_str(ua).map_err(|e| eyre!("invalid user-agent header: {e}"))?;
+    headers.insert(USER_AGENT, hv);
 
     reqwest::Client::builder()
         .default_headers(headers)
         .build()
-        .expect("client")
+        .wrap_err("failed to build HTTP client")
 }
 
 /// Creates a user agent string for the given browser.

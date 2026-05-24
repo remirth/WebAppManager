@@ -37,6 +37,9 @@ enum Commands {
         /// Show what would be installed without making changes
         #[arg(long)]
         dry_run: bool,
+        /// App URL (required when installing from a local manifest file)
+        #[arg(long, value_name = "URL")]
+        app_url: Option<String>,
     },
     Launch {
         name: Option<String>,
@@ -89,7 +92,8 @@ async fn dispatch_command(command: Commands) -> Result<()> {
             timeout,
             name,
             dry_run,
-        } => install_flow(url, timeout, name, dry_run).await,
+            app_url,
+        } => install_flow(url, timeout, name, dry_run, app_url).await,
         Commands::Launch { name } => launch_flow(name).await,
         Commands::List => list_flow().await,
         Commands::Remove { name } => remove_flow(name).await,

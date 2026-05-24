@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::domain::{
     AppEntry, AppKind, Browser, ManifestInfo, derive_base_url_from_manifest, guess_title_from_html,
-    infer_kind_from_exec, is_likely_manifest_url, normalize_url,
+    infer_kind_from_exec, is_likely_manifest_url, is_local_file_path, normalize_url,
 };
 use crate::infra::{
     FinalizeContext, RegistryCache, can_write_policy, create_user_desktop_app_with_cached_html,
@@ -891,14 +891,60 @@ pub async fn fetch_install_html(client: &Client, url: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Collects initial inputs for installation.
+/// Returns `(raw_input, normalized_url_or_path)` where the second value
+/// is the normalized URL for remote installs, or the raw path for local files.
 pub fn collect_install_inputs(url_opt: Option<String>) -> Result<(String, String)> {
     let url_input = match require_input(url_opt, "URL")? {
         Some(u) => u,
-        None => Text::new("Enter URL to install:").prompt()?,
+        None => Text::new("Enter URL or path to manifest:").prompt()?,
     };
-    let url = normalize_url(&url_input);
-    debug!("Install requested for URL: {}", url);
-    Ok((url_input, url))
+    if is_local_file_path(&url_input) {
+        debug!("Local manifest file detected: {}", url_input);
+        Ok((url_input.clone(), url_input))
+    } else {
+        let url = normalize_url(&url_input);
+        debug!("Install requested for URL: {}", url);
+        Ok((url_input, url))
+    }
+}
+
+/// Handles a local manifest file: reads JSON from disk, parses it,
+/// and resolves the app URL from the provided `app_url` or manifest `start_url`.
+/// Returns (`html_content`, manifest, `base_url`).
+pub async fn handle_local_manifest(
+    file_path: &str,
+    app_url: Option<&str>,
+) -> Result<(String, Option<ManifestInfo>, String)> {
+    let content = tokio::fs::read_to_string(file_path)
+        .await
+        .wrap_err_with(|| format!("failed to read manifest file: {file_path}"))?;
+    let manifest_info = crate::infra::http::parse_manifest_json(content)
+        .await
+        .wrap_err("failed to parse local manifest JSON")?;
+
+    if manifest_info.name.is_none() && manifest_info.short_name.is_none() {
+        return Err(eyre!(
+            "Invalid manifest: missing required 'name' or 'short_name' field"
+        ));
+    }
+
+    let base_url = if let Some(url) = app_url {
+        normalize_url(url)
+    } else if let Some(ref start_url) = manifest_info.start_url
+        && start_url.starts_with("http")
+    {
+        start_url.clone()
+    } else {
+        return Err(eyre!(
+            "Cannot determine app URL from local manifest. \
+             Provide --app-url <URL> or ensure the manifest has an absolute start_url."
+        ));
+    };
+
+    eprintln!("Using local manifest: {file_path}");
+    eprintln!("  App URL: {base_url}");
+
+    Ok((String::new(), Some(manifest_info), base_url))
 }
 
 /// Main install flow entry point.
@@ -907,30 +953,60 @@ pub async fn install_flow(
     timeout_secs: u64,
     name_opt: Option<String>,
     dry_run: bool,
+    app_url: Option<String>,
 ) -> Result<()> {
-    // Phase 1-3: Setup
-    let (_url_input, url) = collect_install_inputs(url_opt)?;
-    let browser = detect_browser()
-        .await?
-        .ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
-    eprintln!(
-        "Using browser: {} ({})",
-        browser.name,
-        browser.exe.display()
-    );
-    let ua = make_user_agent(&browser).await;
-    let client = http_client(&ua);
+    // Phase 1: Collect input
+    let (url_input, url) = collect_install_inputs(url_opt)?;
 
-    // Check if URL is a direct manifest URL
-    let (html, manifest_opt, base_url) = if is_likely_manifest_url(&url) {
-        handle_manifest_url(&client, &url).await?
+    // Phase 2: Determine source (local manifest, remote manifest, or standard page)
+    let (html, manifest_opt, base_url) = if is_local_file_path(&url_input) {
+        handle_local_manifest(&url_input, app_url.as_deref()).await?
     } else {
-        // Standard HTML page path
+        // Remote: need HTTP client up front
+        let (browser, ua) = detect_browser_and_ua().await?;
+        let client = http_client(&ua)?;
+
+        if is_likely_manifest_url(&url) {
+            let result = handle_manifest_url(&client, &url).await?;
+            return complete_installation(
+                client,
+                browser,
+                InstallationInput {
+                    base_url: result.2,
+                    html: result.0,
+                    manifest_opt: result.1,
+                },
+                InstallationOptions {
+                    name_opt,
+                    dry_run,
+                    timeout_secs,
+                },
+            )
+            .await;
+        }
+
         let html = fetch_install_html(&client, &url).await;
-        (html, None, url.clone())
+        return complete_installation(
+            client,
+            browser,
+            InstallationInput {
+                base_url: url.clone(),
+                html,
+                manifest_opt: None,
+            },
+            InstallationOptions {
+                name_opt,
+                dry_run,
+                timeout_secs,
+            },
+        )
+        .await;
     };
 
-    // Phase 4-9: Complete the installation process with discovered manifest
+    // Phase 3: Setup for local manifest (browser detection deferred until now)
+    let (browser, ua) = detect_browser_and_ua().await?;
+    let client = http_client(&ua)?;
+
     let input = InstallationInput {
         base_url,
         html,
@@ -942,6 +1018,20 @@ pub async fn install_flow(
         timeout_secs,
     };
     complete_installation(client, browser, input, options).await
+}
+
+/// Detects the browser and creates a user agent string.
+async fn detect_browser_and_ua() -> Result<(Browser, String)> {
+    let browser = detect_browser()
+        .await?
+        .ok_or_else(|| eyre!("No supported Chromium-based browser found"))?;
+    eprintln!(
+        "Using browser: {} ({})",
+        browser.name,
+        browser.exe.display()
+    );
+    let ua = make_user_agent(&browser).await;
+    Ok((browser, ua))
 }
 
 #[cfg(test)]
@@ -1001,5 +1091,86 @@ mod tests {
         let result = handle_no_data_installation(&cache).await;
         assert!(result.is_ok());
         assert!(result.unwrap());
+    }
+
+    #[tokio::test]
+    async fn handle_local_manifest_reads_valid_json() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("waman-local-manifest-{ts}"));
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join("manifest.json");
+        tokio::fs::write(
+            &path,
+            r#"{"name": "TestApp", "start_url": "https://example.com/app"}"#,
+        )
+        .await?;
+
+        let path_str = path.to_string_lossy().to_string();
+        let (_html, manifest, base_url) = handle_local_manifest(&path_str, None).await?;
+
+        assert_eq!(
+            manifest.as_ref().and_then(|m| m.name.as_deref()),
+            Some("TestApp")
+        );
+        assert_eq!(base_url, "https://example.com/app");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_local_manifest_with_app_url_override() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("waman-local-manifest-{ts}"));
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join("manifest.json");
+        tokio::fs::write(&path, r#"{"name": "TestApp"}"#).await?;
+
+        let path_str = path.to_string_lossy().to_string();
+        let (_html, manifest, base_url) =
+            handle_local_manifest(&path_str, Some("https://custom.example")).await?;
+
+        assert_eq!(
+            manifest.as_ref().and_then(|m| m.name.as_deref()),
+            Some("TestApp")
+        );
+        assert_eq!(base_url, "https://custom.example");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_local_manifest_missing_name_errors() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("waman-local-manifest-{ts}"));
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join("manifest.json");
+        tokio::fs::write(&path, r#"{"start_url": "https://example.com"}"#).await?;
+
+        let path_str = path.to_string_lossy().to_string();
+        let result = handle_local_manifest(&path_str, None).await;
+        assert!(result.is_err());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_local_manifest_nonexistent_file_errors() {
+        let result = handle_local_manifest("/nonexistent/manifest.json", None::<&str>).await;
+        assert!(result.is_err());
     }
 }

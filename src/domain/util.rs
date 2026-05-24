@@ -14,6 +14,14 @@ pub fn normalize_url(input: &str) -> String {
     }
 }
 
+/// Checks if the input is a local file path (not a URL).
+pub fn is_local_file_path(input: &str) -> bool {
+    !input.starts_with("http://") && !input.starts_with("https://") && {
+        let p = std::path::Path::new(input);
+        p.is_file()
+    }
+}
+
 /// Checks if a URL is likely pointing directly to a web app manifest.
 pub fn is_likely_manifest_url(url: &str) -> bool {
     std::path::Path::new(url).extension().is_some_and(|ext| {
@@ -75,7 +83,9 @@ pub fn upsert_force_list_policy(
     url: &str,
     app_id: Option<&str>,
 ) -> Result<String> {
-    assert!(!url.trim().is_empty(), "policy url must be non-empty");
+    if url.trim().is_empty() {
+        return Err(eyre::eyre!("policy url must be non-empty"));
+    }
     let mut root: serde_json::Value = if let Some(txt) = existing_json {
         serde_json::from_str(txt).unwrap_or_else(|_| serde_json::json!({}))
     } else {
@@ -207,11 +217,9 @@ pub fn desktop_file_matches(
     url: &str,
     expected_app_id: Option<&str>,
 ) -> (bool, bool, bool, bool, bool) {
-    assert!(
-        !app_name.trim().is_empty(),
-        "expected_name must be non-empty"
-    );
-    assert!(!url.trim().is_empty(), "expected_url must be non-empty");
+    if app_name.trim().is_empty() || url.trim().is_empty() {
+        return (false, false, false, false, false);
+    }
 
     let (name_ok, name_contains_url) = check_name_field(txt, app_name, url);
     let (exec_line, startup_wm_class) = parse_desktop_fields(txt);
@@ -488,5 +496,27 @@ mod tests {
     fn test_derive_base_url_from_manifest_at_root() {
         let result = derive_base_url_from_manifest("https://example.com/manifest.json", None);
         assert_eq!(result, Some("https://example.com/".to_string()));
+    }
+
+    #[test]
+    fn test_is_local_file_path_with_existing_file() {
+        // Cargo.toml always exists relative to the project root
+        assert!(is_local_file_path("Cargo.toml"));
+    }
+
+    #[test]
+    fn test_is_local_file_path_with_nonexistent_file() {
+        assert!(!is_local_file_path("/nonexistent/path/manifest.json"));
+    }
+
+    #[test]
+    fn test_is_local_file_path_with_http_url() {
+        assert!(!is_local_file_path("https://example.com/manifest.json"));
+        assert!(!is_local_file_path("http://example.com/manifest.json"));
+    }
+
+    #[test]
+    fn test_is_local_file_path_with_relative_path() {
+        assert!(is_local_file_path("./Cargo.toml"));
     }
 }

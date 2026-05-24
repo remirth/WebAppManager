@@ -127,7 +127,7 @@ Flatpak and Snap browser installations are not currently supported.
 
 # SEE ALSO
 
-Project repository: https://github.com/remirth/Waman
+Project repository: https://github.com/remirth/waman
 
 # AUTHORS
 

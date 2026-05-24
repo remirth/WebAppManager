@@ -200,10 +200,10 @@ pub async fn poll_for_desktop_file(
 
     let deadline = Instant::now() + timeout;
     let pb = ProgressBar::new_spinner();
-    let style = ProgressStyle::with_template("{spinner} {msg}")
-        .unwrap()
-        .tick_chars("-\\|/ ");
-    pb.set_style(style);
+    let Ok(style) = ProgressStyle::with_template("{spinner} {msg}") else {
+        return None;
+    };
+    pb.set_style(style.tick_chars("-\\|/ "));
     pb.set_message("Waiting for desktop entry in application dirs".to_string());
     pb.enable_steady_tick(Duration::from_millis(120));
 
@@ -468,14 +468,9 @@ pub fn select_desktop_entry<'a>(
     expected_url: &str,
     start_time: SystemTime,
 ) -> Option<&'a DesktopCandidate> {
-    assert!(
-        !expected_name.trim().is_empty(),
-        "expected_name must be non-empty"
-    );
-    assert!(
-        !expected_url.trim().is_empty(),
-        "expected_url must be non-empty"
-    );
+    if expected_name.trim().is_empty() || expected_url.trim().is_empty() {
+        return None;
+    }
 
     let mut newer: Vec<&DesktopCandidate> = vec![];
     let mut all: Vec<&DesktopCandidate> = vec![];
@@ -704,12 +699,11 @@ pub async fn manual_install_flow(
         None
     });
 
-    // Wait for either user signal or browser exit
+    // Wait for either user signal, browser exit, or Ctrl+C
     let result = tokio::select! {
         // User pressed Enter
         _ = rx.recv() => {
             debug!("User indicated installation complete");
-            // Kill browser gracefully
             let _ = child.kill().await;
             let _ = child.wait().await;
             poll_handle.await.ok().flatten()
@@ -722,6 +716,15 @@ pub async fn manual_install_flow(
                 Err(e) => debug!("Browser process error: {}", e),
             }
             poll_handle.await.ok().flatten()
+        }
+
+        // Ctrl+C signal
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\nInterrupted");
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            poll_handle.abort();
+            return Err(eyre!("Interrupted"));
         }
     };
 

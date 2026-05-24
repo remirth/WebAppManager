@@ -34,6 +34,9 @@ waman install https://example.com --name "My App"
 # Install with timeout (for slow connections)
 waman install https://example.com --timeout 60
 
+# Install from a local manifest file (requires --app-url)
+waman install path/to/manifest.json --app-url https://example.com
+
 # Dry run - show what would be installed without making changes
 waman install https://example.com --dry-run
 

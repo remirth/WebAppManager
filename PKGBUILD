@@ -9,7 +9,9 @@ license=('MIT')
 depends=()
 makedepends=('rust' 'cargo' 'scdoc')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')  # Replace with actual checksum after first build
+sha256sums=('SKIP')
+# ^^^ Replace 'SKIP' with the actual SHA-256 checksum before AUR submission.
+# Generate with: sha256sum "$pkgname-$pkgver.tar.gz"
 
 build() {
     cd "waman-$pkgver"

@@ -2,6 +2,12 @@
 name = "waman"
 version = "0.1.0"
 edition = "2024"
+description = "Install and launch web apps (PWAs) on Linux"
+authors = ["remirth"]
+license = "MIT"
+repository = "https://github.com/remirth/waman"
+keywords = ["pwa", "web-app", "linux", "cli", "chromium"]
+readme = "README.md"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
@@ -22,7 +28,7 @@ color-eyre = "0.6.5"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 indicatif = "0.17"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-tokio = { version = "1.36", features = ["macros", "rt-multi-thread", "time", "process", "fs"] }
+tokio = { version = "1.36", features = ["macros", "rt-multi-thread", "time", "process", "fs", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dashmap = "5.5"

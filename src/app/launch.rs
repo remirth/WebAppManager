@@ -41,7 +41,16 @@ pub async fn launch_flow(name_opt: Option<String>) -> Result<()> {
     tracing::debug!("Exec command: {}", app.exec);
 
     let (exe, args) = build_launch_command(&app.exec)?;
-    let status = Command::new(exe).args(args).spawn()?.wait().await?;
+    let mut child = Command::new(exe).args(args).spawn()?;
+
+    let status = tokio::select! {
+        status = child.wait() => status?,
+        _ = tokio::signal::ctrl_c() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(eyre!("Interrupted"));
+        }
+    };
 
     if !status.success() {
         return Err(eyre!("Launch failed with status {}", status));

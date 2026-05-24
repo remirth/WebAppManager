@@ -111,8 +111,8 @@ cargo clippy --all-features --fix -- -W clippy::pedantic -D warnings
 - Use feature flags to reduce compile times (e.g., `default-features = false`)
 
 ### Logging/Debugging
-- Use the `vprintln!` macro for verbose output
-- Respect `VERBOSE`, `TRACE_FETCH`, and `TRACE_DEVTOOLS` flags
+- Use `tracing::debug!` and `tracing::trace!` macros for verbose output
+- Respect `WAMAN_VERBOSE` env var and `RUST_LOG` for log filtering
 - Use `eprintln!` for user-facing error messages
 - Use `println!` for normal output
 
@@ -142,13 +142,13 @@ src/
     filesystem.rs
     http.rs
     policy.rs
-    registry.rs
+    registry_cache.rs       # Cached registry for performance
+    system_limits.rs        # System resource detection
   app/                      # Application use cases (orchestration)
     mod.rs
     install.rs
     launch.rs
     list.rs
-    ports.rs
     remove.rs
 Cargo.toml                  # Dependencies and metadata
 build.rs                    # Quality gate build script
@@ -195,10 +195,10 @@ When working on changes, follow this branch-based workflow:
 2. **Make atomic commits** as you work:
    - Each commit should represent a single logical change
    - Write clear commit messages explaining the "why" not just the "what"
-   - Example commits:
-     - "Add error context to oxide browser launch"
-     - "Fix URL resolution to handle absolute paths correctly"
-     - "Remove unused chromiumoxide dependency"
+    - Example commits:
+      - "Add error context to browser launch flow"
+      - "Fix URL resolution to handle absolute paths correctly"
+      - "Add local manifest file install support with --app-url flag"
 
 3. **Fix all Clippy warnings and pass quality gate before merging**:
    ```bash
